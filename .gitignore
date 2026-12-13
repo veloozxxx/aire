@@ -1,0 +1,6 @@
+.zig-cache/
+zig-out/
+*.o
+
+re-mk/
+.tmp-diag/
