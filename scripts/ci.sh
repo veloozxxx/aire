@@ -79,6 +79,8 @@ check "elf/slices empty"    "$ELF" slices    "d['total']==0"
 check "elf/sigscan nibble"  "$ELF" sigscan   "d['total']>=1" "55 48 8? e5"
 check "elf/sigscan section" "$ELF" sigscan   "d['total']==1" "55 48 89 e5" --section .text --unique
 check "elf/sigscan rip"     "$ELF" sigscan   "d['matches'][0]['resolved']=='0x400220'" "e8 17 00 00 00" --rip 1
+check "elf/find_text"       "$ELF" find_text "d['total']>=1 and any(m['addr'] is not None for m in d['matches'])" "aire-synthetic-elf"
+check "elf/find_bytes hex"  "$ELF" find_bytes "d['total']>=1 and d['matches'][0]['offset']>=0" "616972652d73796e746865746963"
 
 # --- PE --------------------------------------------------------------------
 check "pe/info flags"       "$PE" info       "d['format']=='pe' and d['flags']['has_relocs'] and d['flags']['overlay_size']==0"
@@ -153,13 +155,13 @@ if printf '%s' "$MCP" | python3 -c '
 import json,sys
 m=[json.loads(l) for l in sys.stdin if l.strip()]
 tools=m[1]["result"]["tools"]
-assert len(tools)==22, len(tools)
+assert len(tools)==24, len(tools)
 assert m[3]["error"]["code"]==-32601
 assert m[4]["error"]["code"]==-32602  # xrefs_to without addr
 d=json.loads(m[2]["result"]["content"][0]["text"])
 assert d["info"]["format"]=="pe" and d["counts"]["functions"]==1, d
 ' 2>/dev/null; then
-  pass "mcp: 22 tools, schema params, tool call, -32601, -32602"
+  pass "mcp: 24 tools, schema params, tool call, -32601, -32602"
 else
   fail "mcp contract"
 fi

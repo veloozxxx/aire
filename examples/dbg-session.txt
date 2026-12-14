@@ -1,0 +1,35 @@
+# dbg-session.txt -- GDB-shaped command file for `aire dbg` (native ptrace, x86_64 Linux).
+# Usage:
+#   aire dbg -x examples/dbg-session.txt <target>
+#   aire dbg --batch -x examples/dbg-session.txt <target>   # scripted, no prompt
+#   aire <target> dbg -x examples/dbg-session.txt           # alternate form
+# Requires a target with a `main` symbol (unstripped, -O0 is fine). On a stripped
+# binary `break main` fails/no-ops and the session just runs through -- use an
+# address instead: `break *0x<addr>` (linked VA; PIE slide is applied after exec).
+# `run` resumes a pending breakpoint set before launch. `quit` ends the session;
+# without --batch and without quit, aire dbg drops to its `(aire-dbg)` prompt
+# on stdin (EOF on stdin also ends it).
+
+# 1. breakpoint at main (pending: inserted/re-inserted after exec)
+break main
+
+# 2. launch the inferior; stops at the breakpoint in main
+run
+
+# 3. register dump at the stop (rip, rsp, rbp, ...)
+info registers
+
+# 4. examine 4 words at the current instruction pointer (live memory)
+x/4xw $rip
+
+# 5. disassemble 5 instructions at $rip (live via capstone)
+disas $rip 5
+
+# 6. single-step one instruction, land on the next
+stepi
+
+# 7. kill the stopped inferior (prints [Inferior killed])
+kill
+
+# 8. end the session cleanly (works with or without --batch)
+quit

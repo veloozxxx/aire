@@ -46,6 +46,8 @@ pub const Op = enum {
     rename,
     comment,
     decrypt_strings,
+    find_bytes,
+    find_text,
 
     pub fn fromName(name: []const u8) ?Op {
         return std.meta.stringToEnum(Op, name);
@@ -70,7 +72,7 @@ pub const Params = struct {
     depth: u32 = 0,
     /// decompile: hard ceiling on functions in one answer (0 = auto).
     max_funcs: u32 = 0,
-    /// decompile: rename the root function before `pdg` (identifier-safe).
+    /// decompile: rename the root function in the lifter output (identifier-safe).
     name: ?[]const u8 = null,
     /// decompile: substring search over decompiled bodies.
     grep: ?[]const u8 = null,
@@ -96,6 +98,8 @@ pub const Params = struct {
     slice: ?u32 = null,
     /// disasm: emit undecodable bytes as `.byte 0xNN` and keep going.
     skipdata: bool = false,
+    /// find_text: case-insensitive literal search.
+    ignore_case: bool = false,
 };
 
 /// Byte cap for `bytes`: one hex dump request cannot exceed this.
@@ -379,11 +383,19 @@ fn sidecarWriteOp(io: std.Io, alloc: Allocator, bin: *const Binary, p: Params, k
     var comments = loadSidecarComments(alloc, io, bin) catch return error.OutOfMemory;
     defer freeSidecarNames(alloc, &comments);
     const owned = try alloc.dupe(u8, text);
+    // The map owns `owned` from here on; freeing it again on the write-error
+    // path (via freeSidecarNames) would be a double free. Only free here if
+    // the put itself failed and ownership never transferred.
     switch (kind) {
-        .names => try names.put(p.addr, owned),
-        .comments => try comments.put(p.addr, owned),
+        .names => names.put(p.addr, owned) catch {
+            alloc.free(owned);
+            return error.OutOfMemory;
+        },
+        .comments => comments.put(p.addr, owned) catch {
+            alloc.free(owned);
+            return error.OutOfMemory;
+        },
     }
-    errdefer alloc.free(owned);
 
     try writeSidecarFile(io, alloc, bin, &names, &comments);
 
@@ -1224,6 +1236,38 @@ pub fn runOp(io: std.Io, alloc: Allocator, bin: *const Binary, op: Op, p: Params
             }
             return renderPageKey(alloc, "matches", frags.items, matches.len, p.offset, BYTE_CAP, false);
         },
+        .find_bytes, .find_text => {
+            const pat_text = p.pattern orelse return error.BadSignature;
+            var pat: []scan.MaskedByte = undefined;
+            if (op == .find_text) {
+                pat = try scan.maskedFromText(alloc, pat_text, p.ignore_case);
+            } else {
+                pat = try scan.parsePatternOrHex(alloc, pat_text);
+            }
+            defer alloc.free(pat);
+            const res = scan.findBytesRaw(alloc, bin, pat, 100_000) catch return error.OutOfMemory;
+            defer {
+                alloc.free(res.items);
+            }
+            if (p.unique and res.items.len != 1) return error.NotUnique;
+            const slice = pageSlice(scan.RawMatch, res.items, p.offset, cap_limit);
+            var frags: std.ArrayList([]const u8) = .empty;
+            defer {
+                for (frags.items) |f| alloc.free(f);
+                frags.deinit(alloc);
+            }
+            for (slice) |m| {
+                var fw = W.init(alloc);
+                errdefer fw.deinit();
+                try fw.writer.print("{{\"offset\":{d},\"addr\":", .{m.offset});
+                if (m.addr) |a| try jaddr(&fw, a) else try fw.writer.writeAll("null");
+                try fw.writer.writeAll(",\"section\":");
+                try joptStr(&fw, m.section);
+                try fw.writer.writeAll("}");
+                try frags.append(alloc, try fw.toOwnedSlice());
+            }
+            return renderPageKey(alloc, "matches", frags.items, res.items.len, p.offset, BYTE_CAP, res.truncated);
+        },
         .siggen => {
             if (p.addr == 0) return error.BadAddress;
             var span_len: u64 = if (p.len == 0) 32 else p.len;
@@ -1437,8 +1481,9 @@ fn renderWithHeader(alloc: Allocator, comptime key: []const u8, header: []const 
     }
 }
 
-/// Decompile a function dossier: native x86 lifter first (see
-/// native_decompile.zig), rizin + rz-ghidra as the fallback.
+/// Decompile a function dossier with the built-in lifters (see
+/// native_decompile.zig: x86/x86_64 + AArch64 subset); other
+/// architectures report `unavailable`.
 ///
 /// * `addr != 0` — the root function, plus its direct callees when
 ///   `--depth` > 0 (BFS, capped by `--max-funcs`), each with callers and
@@ -1446,8 +1491,7 @@ fn renderWithHeader(alloc: Allocator, comptime key: []const u8, header: []const 
 /// * `addr == 0` and `--grep` — decompile up to `--max-funcs` functions
 ///   (largest first) and report bodies containing the substring.
 ///
-/// All functions share one rizin process: `aa` runs once, so a dossier of
-/// eight functions costs one analysis instead of eight.
+/// No subprocess is spawned: every entry comes from the in-process lifter.
 fn decompileObject(io: std.Io, alloc: Allocator, bin: *const Binary, p: Params, cache: ?*OpCache) OpError![]const u8 {
     if (p.addr == 0) {
         if (p.grep) |pat| return grepDecompile(io, alloc, bin, p, pat);
@@ -1479,7 +1523,7 @@ fn decompileObject(io: std.Io, alloc: Allocator, bin: *const Binary, p: Params, 
         const code_capped = raw_code.len > MAX_CODE;
         const code = if (code_capped) raw_code[0..MAX_CODE] else raw_code;
         const kind = if (entry) |e| e.kind else "unavailable";
-        const backend = if (entry) |e| e.backend else "rizin";
+        const backend = if (entry) |e| e.backend else "aire-native";
         const want_callers = idx == 0 or p.callers;
         const raw_sites = if (want_callers) sites_map.get(fa) orelse &.{} else &.{};
         // Dossier callers are containing functions, not raw call sites:
@@ -1587,16 +1631,10 @@ fn grepDecompile(io: std.Io, alloc: Allocator, bin: *const Binary, p: Params, pa
 
 const CodeEntry = struct { code: []const u8, kind: []const u8, backend: []const u8 };
 
-/// Decompile every address: the native x86 lifter first (instant, no
-/// subprocess), then whatever it rejects goes to one rizin process, which
-/// falls back to `pdf` for functions where `pdg` returned nothing.
-/// rz-ghidra needs seconds on very large functions (the biggest shipping
-/// functions here are ~270 KB of code). Anything above this is reported as
-/// `skipped_large` instead of stalling a whole batch.
-const MAX_PDG_FUNC: u64 = 32 * 1024;
-
-/// Per-function code ceiling. Keeps one giant ghidra body inside the global
-/// byte cap instead of letting it push every other function out.
+/// Decompile every address with the built-in native lifter only.
+/// No subprocess, ever: architectures without a lifter (everything
+/// but x86/x86_64/AArch64) and undecodable entries are reported as
+/// `kind: "unavailable"` with `backend: "aire-native"`.
 const MAX_CODE: usize = 96 * 1024;
 
 fn batchDecompile(
@@ -1607,146 +1645,26 @@ fn batchDecompile(
     root_name: ?[]const u8,
     exempt: ?u64,
 ) OpError!std.AutoHashMap(u64, CodeEntry) {
+    _ = io;
     var result: std.AutoHashMap(u64, CodeEntry) = .init(alloc);
-    if (addrs.len == 0) return result;
-
-    // Native pass first: aire's own lifter answers x86/x86_64 outright at any
-    // size rizin would skip. Anything it rejects falls through: oversized
-    // non-root functions are reported skipped_large (that is rizin's budget),
-    // the rest go to one rizin process below.
-    var remaining: std.ArrayList(u64) = .empty;
-    defer remaining.deinit(alloc);
+    errdefer {
+        var it = result.iterator();
+        while (it.next()) |kv| alloc.free(kv.value_ptr.*.code);
+        result.deinit();
+    }
     for (addrs) |a| {
         const is_root = exempt != null and a == exempt.?;
         const hint: []const u8 = if (is_root) (root_name orelse funcName(bin, a)) else funcName(bin, a);
         if (native_dec.decompile(alloc, bin, a, funcSize(bin, a), hint)) |code| {
             try result.put(a, .{ .code = code, .kind = "native", .backend = "aire-native" });
-            continue;
         } else |err| switch (err) {
-            error.UnsupportedArch, error.BadAddress, error.CapstoneFailed, error.Empty => {},
+            error.UnsupportedArch, error.BadAddress, error.CapstoneFailed, error.Empty => {
+                try result.put(a, .{ .code = "", .kind = "unavailable", .backend = "aire-native" });
+            },
             error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-        }
-        if (!is_root and funcSize(bin, a) > MAX_PDG_FUNC) {
-            try result.put(a, .{ .code = "", .kind = "skipped_large", .backend = "rizin+rz-ghidra" });
-            continue;
-        }
-        try remaining.append(alloc, a);
-    }
-    if (remaining.items.len == 0) return result;
-
-    var got = try runBatch(io, alloc, bin.path, remaining.items, root_name, "pdg");
-    defer got.map.deinit();
-    var missing: std.ArrayList(u64) = .empty;
-    defer missing.deinit(alloc);
-
-    for (remaining.items) |a| {
-        if (got.map.get(a)) |body| {
-            try result.put(a, .{ .code = body, .kind = "decompile", .backend = "rizin+rz-ghidra" });
-        } else {
-            try missing.append(alloc, a);
-        }
-    }
-    // A timed-out pdg batch is not retried with pdf: those functions are the
-    // expensive ones, and disassembly text is noise for a code search.
-    if (missing.items.len > 0 and !got.timed_out) {
-        var got2 = try runBatch(io, alloc, bin.path, missing.items, null, "pdf");
-        defer got2.map.deinit();
-        for (missing.items) |a| {
-            if (got2.map.get(a)) |body| {
-                try result.put(a, .{ .code = body, .kind = "disassembly", .backend = "rizin+pdf" });
-            } else {
-                try result.put(a, .{ .code = "", .kind = "unavailable", .backend = "rizin" });
-            }
-        }
-    } else if (missing.items.len > 0) {
-        for (missing.items) |a| {
-            try result.put(a, .{ .code = "", .kind = "timeout", .backend = "rizin" });
         }
     }
     return result;
-}
-
-/// One rizin run for many functions: `aa` once, then per-address
-/// `s; af; [afn;] echo MARK; <cmd>; echo ENDMARK`. Returns owned bodies.
-fn runBatch(
-    io: std.Io,
-    alloc: Allocator,
-    path: []const u8,
-    addrs: []const u64,
-    root_name: ?[]const u8,
-    cmd: []const u8,
-) OpError!BatchResult {
-    var script = W.init(alloc);
-    defer script.deinit();
-    try script.writer.writeAll("aa;\n");
-    for (addrs, 0..) |a, i| {
-        try script.writer.print("s 0x{x}; af;", .{a});
-        if (i == 0) {
-            if (root_name) |nm| {
-                if (isIdent(nm)) try script.writer.print("afn {s};", .{nm});
-            }
-        }
-        try script.writer.print("echo AIREB:{x}; {s}; echo AIREE:{x};\n", .{ a, cmd, a });
-    }
-
-    var out = BatchResult{ .map = .init(alloc) };
-    const res = (try runRizin(io, alloc, path, script.written())) orelse return out;
-    out.timed_out = res.timed_out;
-    defer {
-        alloc.free(res.stdout);
-        alloc.free(res.stderr);
-    }
-    const clean = try stripAnsi(alloc, res.stdout);
-    defer alloc.free(clean);
-
-    var cur: ?u64 = null;
-    var lines: std.ArrayList([]const u8) = .empty;
-    defer lines.deinit(alloc);
-    var it = std.mem.splitScalar(u8, clean, '\n');
-    while (it.next()) |raw| {
-        const line = raw;
-        if (std.mem.startsWith(u8, line, "AIREB:")) {
-            if (cur) |a| try finishBody(alloc, &out.map, a, lines.items);
-            lines.clearRetainingCapacity();
-            cur = std.fmt.parseInt(u64, std.mem.trim(u8, line[6..], " \r"), 16) catch null;
-            continue;
-        }
-        if (std.mem.startsWith(u8, line, "AIREE:")) {
-            if (cur) |a| try finishBody(alloc, &out.map, a, lines.items);
-            lines.clearRetainingCapacity();
-            cur = null;
-            continue;
-        }
-        if (cur != null) try lines.append(alloc, line);
-    }
-    if (cur) |a| try finishBody(alloc, &out.map, a, lines.items);
-    return out;
-}
-
-const BatchResult = struct { map: std.AutoHashMap(u64, []u8), timed_out: bool = false };
-
-fn finishBody(alloc: Allocator, map: *std.AutoHashMap(u64, []u8), addr: u64, lines: []const []const u8) !void {
-    if (lines.len == 0) return;
-    const joined = try std.mem.join(alloc, "\n", lines);
-    const trimmed = std.mem.trim(u8, joined, " \n\r");
-    if (!isCodeOutput(trimmed)) {
-        alloc.free(joined);
-        return;
-    }
-    const body = try alloc.dupe(u8, trimmed);
-    alloc.free(joined);
-    // A renamed/echoed duplicate replaces an empty earlier answer.
-    const gop = try map.getOrPut(addr);
-    if (gop.found_existing) alloc.free(gop.value_ptr.*);
-    gop.value_ptr.* = body;
-}
-
-fn isIdent(s: []const u8) bool {
-    if (s.len == 0 or s.len > 200) return false;
-    for (s) |c| {
-        if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '$' or c == '.')) return false;
-    }
-    return true;
 }
 
 const Graph = struct { addrs: []u64, depths: []u32, truncated: bool };
@@ -2001,105 +1919,6 @@ fn matchSnippet(alloc: Allocator, code: []const u8, pat: []const u8) ?[]u8 {
     return null;
 }
 
-/// Runs one rizin script and returns ANSI-stripped output when it looks like
-/// real code; null when the tool is missing, times out, fails, or answers with
-/// usage/error text.
-fn tryDecompile(io: std.Io, alloc: Allocator, path: []const u8, script: []const u8) OpError!?[]u8 {
-    const res = (try runRizin(io, alloc, path, script)) orelse return null;
-    defer { alloc.free(res.stdout); alloc.free(res.stderr); }
-    if (res.term != .exited or res.term.exited != 0) return null;
-    const clean = try stripAnsi(alloc, res.stdout);
-    if (isCodeOutput(clean)) return clean;
-    alloc.free(clean);
-    return null;
-}
-
-/// A backend answer is real code only when it is non-empty and is neither a
-/// command usage dump nor an error line.
-fn isCodeOutput(s: []const u8) bool {
-    if (s.len == 0) return false;
-    if (std.mem.startsWith(u8, s, "Usage: ")) return false;
-    if (std.mem.startsWith(u8, s, "ERROR")) return false;
-    if (std.mem.indexOf(u8, s, "Unknown command") != null) return false;
-    return true;
-}
-
-const ToolResult = struct { stdout: []u8, stderr: []u8, term: std.process.Child.Term, timed_out: bool = false };
-
-/// Hard wall-clock budget: 20 s of analysis plus 3 s per scripted function,
-/// capped at 300 s. `std.process.run`'s timeout only bounds each pipe read,
-/// so a runaway script needs an external kill — `timeout(1)` on POSIX.
-fn budgetSeconds(script: []const u8) u64 {
-    const marks = std.mem.count(u8, script, "AIREB:");
-    // A single function gets a generous budget: root dossiers are deliberate.
-    if (marks <= 1) return 90;
-    return @min(12 + 2 * @as(u64, @intCast(marks)), 90);
-}
-
-fn runRizin(io: std.Io, alloc: Allocator, path: []const u8, script: []const u8) OpError!?ToolResult {
-    const secs = try std.fmt.allocPrint(alloc, "{d}", .{budgetSeconds(script)});
-
-    defer alloc.free(secs);
-    const argv_buf = if (@import("builtin").os.tag == .windows) [_][]const u8{
-        "rizin", "-q", "-2", "-e", "scr.color=0", "-e", "scr.utf8=0", "-c", script, path,
-    } else [_][]const u8{
-        "timeout", "-s", "KILL", secs, "rizin", "-q", "-2", "-e", "scr.color=0", "-e", "scr.utf8=0", "-c", script, path,
-    };
-    const res = std.process.run(alloc, io, .{
-        .argv = &argv_buf,
-        .stdout_limit = .limited(16 * 1024 * 1024),
-        .stderr_limit = .limited(1024 * 1024),
-    }) catch |e| switch (e) {
-        error.FileNotFound => return null,
-        error.Timeout => return null,
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    // timeout(1) exits 124 when it had to kill the child. Whatever rizin
-    // flushed before the kill is still parsed: completed functions count.
-    // Killed by our own deadline: timeout(1) ends the child with SIGKILL, so
-    // the Term we see is `.signal`, not the 124/137 exit status.
-    const timed_out = res.term == .signal or (res.term == .exited and res.term.exited == 124);
-    return .{ .stdout = res.stdout, .stderr = res.stderr, .term = res.term, .timed_out = timed_out };
-}
-
-fn stripAnsi(alloc: Allocator, s: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
-    var i: usize = 0;
-    while (i < s.len) {
-        if (s[i] == 0x1b) {
-            if (i + 1 < s.len and s[i + 1] == '[') {
-                i += 2;
-                while (i < s.len and !(s[i] >= 0x40 and s[i] <= 0x7e)) i += 1;
-                if (i < s.len) i += 1;
-                continue;
-            }
-            if (i + 1 < s.len and (s[i + 1] == '(' or s[i + 1] == ')')) {
-                i += 3;
-                continue;
-            }
-            if (i + 1 < s.len and s[i + 1] == ']') {
-                i += 2;
-                while (i < s.len and s[i] != 0x07) {
-                    if (s[i] == 0x1b and i + 1 < s.len and s[i + 1] == '\\') { i += 2; break; }
-                    i += 1;
-                }
-                if (i < s.len and s[i] == 0x07) i += 1;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        try out.append(alloc, s[i]);
-        i += 1;
-    }
-    var end = out.items.len;
-    while (end > 0 and (out.items[end - 1] == '\n' or out.items[end - 1] == ' ' or out.items[end - 1] == '\r')) end -= 1;
-    out.shrinkRetainingCapacity(end);
-    return out.toOwnedSlice(alloc);
-}
-
 /// Text-mode flags: only what differs from the default, so an ordinary
 /// binary does not print twelve lines of `false`.
 fn infoFlagsText(w: *W, f: model.Flags) !void {
@@ -2205,6 +2024,21 @@ pub fn runOpText(io: std.Io, alloc: Allocator, bin: *const Binary, op: Op, p: Pa
                 if (m.get("resolved")) |rv| {
                     if (rv != .null) try w.writer.print(", resolved {s}", .{rv.string});
                 }
+                try w.writer.writeAll("\n");
+            }
+        },
+        .find_bytes, .find_text => {
+            const parsed = std.json.parseFromSlice(std.json.Value, alloc, json, .{}) catch return error.WriteFailed;
+            defer parsed.deinit();
+            const ms = parsed.value.object.get("matches") orelse return error.WriteFailed;
+            for (ms.array.items) |mv| {
+                const m = mv.object;
+                const off = m.get("offset").?.integer;
+                try w.writer.print("off 0x{x} ({d})", .{ off, off });
+                const av = m.get("addr").?;
+                if (av != .null) try w.writer.print(" va {s}", .{av.string});
+                const sv = m.get("section").?;
+                if (sv != .null) try w.writer.print(" {s}", .{sv.string});
                 try w.writer.writeAll("\n");
             }
         },

@@ -11,7 +11,7 @@
 //! floating point / SIMD semantics, or evaluation of transforms beyond the
 //! block. Anything outside the lifted subset degrades to a comment that
 //! carries the original mnemonic and operands, never to invented C.
-//! Other architectures stay on the rizin path in core.zig.
+//! Other architectures report unavailable from core.zig; no fallback engine exists.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const model = @import("model.zig");
@@ -52,6 +52,8 @@ const State = struct {
     has_value_return: bool = false,
     rax_written: bool = false,
     arg_written: [6]bool = @splat(false),
+    x0_written: bool = false,
+    aapcs_written: [8]bool = @splat(false),
 
     fn deinit(self: *State) void {
         for (self.lines.items) |l| self.alloc.free(l);
@@ -159,6 +161,8 @@ const State = struct {
     }
 
     fn build(self: *State, insns: []const Insn) !void {
+        const arm = self.bin.arch == .aarch64;
+        const arm32 = self.bin.arch == .arm;
         var idx_map = std.AutoHashMap(u64, usize).init(self.alloc);
         defer idx_map.deinit();
         for (insns, 0..) |ins, i| try idx_map.put(ins.addr, i);
@@ -175,7 +179,13 @@ const State = struct {
             if ((std.mem.eql(u8, ins.mnemonic, "jmp") or isJcc(ins.mnemonic)) and ins.target == null) {
                 has_indirect = true;
             }
-            if (isTransfer(ins.mnemonic) and i + 1 < insns.len) {
+            if (arm and std.mem.eql(u8, trim(ins.mnemonic), "br") and ins.target == null) {
+                has_indirect = true;
+            }
+            if (arm32 and std.mem.eql(u8, arm32Base(ins.mnemonic), "bx") and ins.target == null) {
+                has_indirect = true;
+            }
+            if ((isTransfer(ins.mnemonic) or (arm and isArmTransfer(trim(ins.mnemonic))) or (arm32 and isArm32Transfer(ins.mnemonic, ins.operands))) and i + 1 < insns.len) {
                 try leaders.put(insns[i + 1].addr, {});
             }
         }
@@ -198,13 +208,17 @@ const State = struct {
             while (end < insns.len and !leaders.contains(insns[end].addr)) end += 1;
             const last = insns[end - 1];
             if (last.target) |t| {
-                const is_branch = std.mem.eql(u8, last.mnemonic, "jmp") or isJcc(last.mnemonic);
+                const is_branch = std.mem.eql(u8, last.mnemonic, "jmp") or isJcc(last.mnemonic) or
+                    (arm and isArmBranch(trim(last.mnemonic))) or
+                    (arm32 and std.mem.eql(u8, arm32Base(last.mnemonic), "bx"));
                 if (is_branch and leaders.contains(t) and !reachable.contains(t)) {
                     try reachable.put(t, {});
                     try queue.append(self.alloc, t);
                 }
             }
-            const no_fall = std.mem.eql(u8, last.mnemonic, "jmp") or std.mem.eql(u8, last.mnemonic, "ret") or std.mem.eql(u8, last.mnemonic, "retn");
+            const no_fall = std.mem.eql(u8, last.mnemonic, "jmp") or std.mem.eql(u8, last.mnemonic, "ret") or std.mem.eql(u8, last.mnemonic, "retn") or
+                (arm and (std.mem.eql(u8, trim(last.mnemonic), "b") or std.mem.eql(u8, trim(last.mnemonic), "ret") or std.mem.eql(u8, trim(last.mnemonic), "br"))) or
+                (arm32 and isArm32Transfer(last.mnemonic, last.operands) and !std.mem.eql(u8, arm32Base(last.mnemonic), "b"));
             if (!no_fall and end < insns.len) {
                 const nxt = insns[end].addr;
                 if (!reachable.contains(nxt)) {
@@ -235,6 +249,14 @@ const State = struct {
     }
 
     fn translate(self: *State, ins: *const Insn, idx_map: *const std.AutoHashMap(u64, usize)) !void {
+        if (self.bin.arch == .aarch64) {
+            try self.translateArm(ins, idx_map);
+            return;
+        }
+        if (self.bin.arch == .arm) {
+            try self.translateArm32(ins, idx_map);
+            return;
+        }
         const ops = try splitOperands(self.alloc, ins.operands);
         defer self.alloc.free(ops);
         const m = ins.mnemonic;
@@ -816,7 +838,1065 @@ const State = struct {
         }
         return null;
     }
+
+    // ---- AArch64 subset -----------------------------------------------------
+    // Registers keep Capstone names (x0..x30/w0..w30/sp); fp/lr normalize to
+    // x29/x30, wzr/xzr writes are dropped. AAPCS argument registers x0..x7
+    // are tracked like SysV rdi..r9 on the x86 path.
+
+    fn armRegName(self: *State, s_in: []const u8) ![]u8 {
+        const s = trim(s_in);
+        if (std.mem.eql(u8, s, "fp")) return self.alloc.dupe(u8, "x29");
+        if (std.mem.eql(u8, s, "lr")) return self.alloc.dupe(u8, "x30");
+        return self.alloc.dupe(u8, s);
+    }
+
+    fn armVal(self: *State, op: []const u8) ![]u8 {
+        const t = trim(op);
+        if (t.len > 0 and t[0] == '#') return self.alloc.dupe(u8, trim(t[1..]));
+        return self.armRegName(t);
+    }
+
+    fn armMarkWritten(self: *State, dst_op: []const u8) void {
+        const t = trim(dst_op);
+        var n: ?usize = null;
+        if (std.mem.eql(u8, t, "fp")) n = 29;
+        if (std.mem.eql(u8, t, "lr")) n = 30;
+        if (n == null and t.len >= 2 and (t[0] == 'x' or t[0] == 'w')) {
+            n = std.fmt.parseInt(usize, t[1..], 10) catch null;
+        }
+        const num = n orelse return;
+        if (num == 0) self.x0_written = true;
+        if (num < 8) self.aapcs_written[num] = true;
+    }
+
+    fn armCallArgs(self: *State) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(self.alloc);
+        for (self.aapcs_written, 0..) |w, i| {
+            if (!w) continue;
+            if (out.items.len > 0) try out.appendSlice(self.alloc, ", ");
+            try out.print(self.alloc, "x{d}", .{i});
+        }
+        return out.toOwnedSlice(self.alloc);
+    }
+
+    fn armCondExpr(self: *State, cc: []const u8) ![]u8 {
+        const p = self.pending orelse return self.alloc.dupe(u8, "flags");
+        if (p.mode == .zero) {
+            if (eqlAny(cc, &.{ "eq", "cs", "hs", "cc", "lo" })) {
+                return std.fmt.allocPrint(self.alloc, "(({s}) == 0)", .{p.lhs});
+            }
+            if (eqlAny(cc, &.{ "ne", "hi", "ls" })) {
+                return std.fmt.allocPrint(self.alloc, "(({s}) != 0)", .{p.lhs});
+            }
+            return self.alloc.dupe(u8, "flags");
+        }
+        const l = p.lhs;
+        const r = p.rhs;
+        if (std.mem.eql(u8, cc, "eq")) return std.fmt.allocPrint(self.alloc, "(({s}) == ({s}))", .{ l, r });
+        if (std.mem.eql(u8, cc, "ne")) return std.fmt.allocPrint(self.alloc, "(({s}) != ({s}))", .{ l, r });
+        if (eqlAny(cc, &.{ "cs", "hs", "hi" })) {
+            const op: []const u8 = if (std.mem.eql(u8, cc, "hi")) ">" else ">=";
+            return std.fmt.allocPrint(self.alloc, "(({s}) {s} ({s}))", .{ l, op, r });
+        }
+        if (eqlAny(cc, &.{ "cc", "lo", "ls" })) {
+            const op: []const u8 = if (std.mem.eql(u8, cc, "ls")) "<=" else "<";
+            return std.fmt.allocPrint(self.alloc, "(({s}) {s} ({s}))", .{ l, op, r });
+        }
+        if (std.mem.eql(u8, cc, "mi")) return std.fmt.allocPrint(self.alloc, "((int64_t)({s} - {s}) < 0)", .{ l, r });
+        if (std.mem.eql(u8, cc, "pl")) return std.fmt.allocPrint(self.alloc, "((int64_t)({s} - {s}) >= 0)", .{ l, r });
+        if (std.mem.eql(u8, cc, "ge")) return std.fmt.allocPrint(self.alloc, "((int64_t)({s}) >= (int64_t)({s}))", .{ l, r });
+        if (std.mem.eql(u8, cc, "lt")) return std.fmt.allocPrint(self.alloc, "((int64_t)({s}) < (int64_t)({s}))", .{ l, r });
+        if (std.mem.eql(u8, cc, "gt")) return std.fmt.allocPrint(self.alloc, "((int64_t)({s}) > (int64_t)({s}))", .{ l, r });
+        if (std.mem.eql(u8, cc, "le")) return std.fmt.allocPrint(self.alloc, "((int64_t)({s}) <= (int64_t)({s}))", .{ l, r });
+        return self.alloc.dupe(u8, "flags");
+    }
+
+    const ArmMem = struct {
+        expr: []u8,
+        wb_reg: ?[]u8 = null,
+        wb_delta: ?[]u8 = null,
+        wb_pre: bool = false,
+    };
+
+    fn armMemFree(self: *State, m: *ArmMem) void {
+        self.alloc.free(m.expr);
+        if (m.wb_reg) |r| self.alloc.free(r);
+        if (m.wb_delta) |d| self.alloc.free(d);
+    }
+
+    fn armParseMem(self: *State, op_in: []const u8) !ArmMem {
+        const op = trim(op_in);
+        const lb = std.mem.indexOfScalar(u8, op, '[') orelse {
+            // literal form: ldr x0, #0xADDR
+            return .{ .expr = try self.armVal(op) };
+        };
+        const rb = std.mem.indexOfScalarPos(u8, op, lb + 1, ']') orelse op.len;
+        const inside = op[lb + 1 .. rb];
+        const suffix = trim(op[@min(rb + 1, op.len)..]);
+        const parts = try splitOperands(self.alloc, inside);
+        defer self.alloc.free(parts);
+        if (parts.len == 0) return .{ .expr = try self.alloc.dupe(u8, "0") };
+        const base = try self.armRegName(parts[0]);
+        errdefer self.alloc.free(base);
+        var expr = try self.alloc.dupe(u8, base);
+        errdefer self.alloc.free(expr);
+        var imm_text: ?[]const u8 = null;
+        var pi: usize = 1;
+        while (pi < parts.len) : (pi += 1) {
+            const part = trim(parts[pi]);
+            if (part.len > 0 and part[0] == '#') {
+                imm_text = trim(part[1..]);
+                if (std.mem.eql(u8, suffix, "!")) {
+                    // pre-index: base moves first, expr stays the bare base
+                } else if (imm_text.?[0] == '-') {
+                    const joined = try std.fmt.allocPrint(self.alloc, "{s} - {s}", .{ expr, imm_text.?[1..] });
+                    self.alloc.free(expr);
+                    expr = joined;
+                } else {
+                    const joined = try std.fmt.allocPrint(self.alloc, "{s} + {s}", .{ expr, imm_text.? });
+                    self.alloc.free(expr);
+                    expr = joined;
+                }
+            } else if (pi + 1 < parts.len and trim(parts[pi + 1]).len > 0 and trim(parts[pi + 1])[0] != '#') {
+                const reg = try self.armRegName(part);
+                defer self.alloc.free(reg);
+                const joined = try std.fmt.allocPrint(self.alloc, "{s} + {s}", .{ expr, reg });
+                self.alloc.free(expr);
+                expr = joined;
+            } else {
+                // register offset, possibly followed by a shift part
+                const reg = try self.armRegName(part);
+                defer self.alloc.free(reg);
+                var joined = try std.fmt.allocPrint(self.alloc, "{s} + {s}", .{ expr, reg });
+                if (pi + 1 < parts.len) {
+                    const sh = trim(parts[pi + 1]);
+                    if (std.mem.startsWith(u8, sh, "lsl")) {
+                        const n = trim(sh[3..]);
+                        const n2 = if (n.len > 0 and n[0] == '#') trim(n[1..]) else n;
+                        const j2 = try std.fmt.allocPrint(self.alloc, "({s} << {s})", .{ joined, n2 });
+                        self.alloc.free(joined);
+                        joined = j2;
+                        pi += 1;
+                    } else if (std.mem.startsWith(u8, sh, "uxtw") or std.mem.startsWith(u8, sh, "sxtw") or std.mem.startsWith(u8, sh, "uxtx") or std.mem.startsWith(u8, sh, "sxtx")) {
+                        // extension shift: approximate with the plain register
+                        pi += 1;
+                    }
+                }
+                self.alloc.free(expr);
+                expr = joined;
+            }
+        }
+        var m = ArmMem{ .expr = expr };
+        if (std.mem.eql(u8, suffix, "!") and imm_text != null) {
+            m.wb_reg = base;
+            m.wb_delta = try self.alloc.dupe(u8, imm_text.?);
+            m.wb_pre = true;
+        } else if (std.mem.startsWith(u8, suffix, ",")) {
+            const d = trim(suffix[1..]);
+            if (d.len > 0 and d[0] == '#') {
+                m.wb_reg = base;
+                m.wb_delta = try self.alloc.dupe(u8, trim(d[1..]));
+            }
+        }
+        if (m.wb_reg == null or (m.wb_reg != null and !std.mem.eql(u8, m.wb_reg.?, base))) {
+            if (m.wb_reg == null) m.wb_reg = base else {
+                self.alloc.free(base);
+            }
+        }
+        return m;
+    }
+
+    fn armEmitWbPre(self: *State, m: *const ArmMem) !void {
+        if (m.wb_pre and m.wb_reg != null and m.wb_delta != null) {
+            try self.emit("{s} += {s};", .{ m.wb_reg.?, m.wb_delta.? });
+        }
+    }
+    fn armEmitWbPost(self: *State, m: *const ArmMem) !void {
+        if (!m.wb_pre and m.wb_reg != null and m.wb_delta != null) {
+            try self.emit("{s} += {s};", .{ m.wb_reg.?, m.wb_delta.? });
+        }
+    }
+
+    fn armRegWidth(reg: []const u8) u8 {
+        const t = trim(reg);
+        if (t.len > 0 and t[0] == 'w') return 4;
+        return 8;
+    }
+
+    fn armLoadType(m: []const u8, reg: []const u8) []const u8 {
+        if (std.mem.containsAtLeast(u8, m, 1, "sb")) return "int8_t";
+        if (std.mem.containsAtLeast(u8, m, 1, "sh")) return "int16_t";
+        if (std.mem.containsAtLeast(u8, m, 1, "sw")) return "int32_t";
+        if (std.mem.endsWith(u8, m, "b")) return "uint8_t";
+        if (std.mem.endsWith(u8, m, "h")) return "uint16_t";
+        return if (armRegWidth(reg) == 4) "uint32_t" else "uint64_t";
+    }
+
+    fn armGoto(self: *State, ins: *const Insn, idx_map: *const std.AutoHashMap(u64, usize)) !void {
+        if (ins.target) |t| {
+            if (idx_map.contains(t)) try self.emit("goto L{x};", .{t}) else
+                try self.emit("// branch to 0x{x} (outside this function)", .{t});
+        } else {
+            try self.emit("// branch at 0x{x} (target unknown)", .{ins.addr});
+        }
+    }
+
+    fn armShiftWrap(self: *State, val: []u8, ops: []const []const u8, at: usize) ![]u8 {
+        if (at >= ops.len) return val;
+        const sh = trim(ops[at]);
+        const kind: ?[]const u8 = blk: {
+            if (std.mem.startsWith(u8, sh, "lsl")) break :blk "<<";
+            if (std.mem.startsWith(u8, sh, "lsr")) break :blk ">>";
+            if (std.mem.startsWith(u8, sh, "asr")) break :blk ">>";
+            break :blk null;
+        };
+        const k = kind orelse return val;
+        var rest = trim(sh[3..]);
+        if (rest.len > 0 and rest[0] == '#') rest = trim(rest[1..]);
+        const out = try std.fmt.allocPrint(self.alloc, "({s} {s} {s})", .{ val, k, rest });
+        self.alloc.free(val);
+        return out;
+    }
+
+    fn translateArm(self: *State, ins: *const Insn, idx_map: *const std.AutoHashMap(u64, usize)) !void {
+        const ops = try splitOperands(self.alloc, ins.operands);
+        defer self.alloc.free(ops);
+        const m = trim(ins.mnemonic);
+
+        if (eqlAny(m, &.{ "nop", "hint", "paciasp", "autiasp", "bti", "bti_c", "bti_j", "bti_jc", "yield", "wfe", "wfi", "sev", "sevl", "dmb", "dsb", "isb" })) return;
+
+        if (std.mem.eql(u8, m, "ret")) {
+            if (self.x0_written) {
+                try self.emit("return x0;", .{});
+                self.has_value_return = true;
+            } else try self.emit("return;", .{});
+            return;
+        }
+        if (std.mem.eql(u8, m, "br") and ops.len > 0) {
+            const r = try self.armRegName(ops[0]);
+            defer self.alloc.free(r);
+            try self.emit("goto *({s});", .{r});
+            return;
+        }
+        if (std.mem.eql(u8, m, "blr") and ops.len > 0) {
+            const r = try self.armRegName(ops[0]);
+            defer self.alloc.free(r);
+            const args = try self.armCallArgs();
+            defer self.alloc.free(args);
+            try self.emit("x0 = ({s})({s});", .{ r, args });
+            self.x0_written = true;
+            self.aapcs_written = @splat(false);
+            self.clearPending();
+            return;
+        }
+        if (std.mem.eql(u8, m, "bl")) {
+            const callee = blk: {
+                if (ins.target) |t| break :blk try self.nameForTarget(t);
+                break :blk try self.alloc.dupe(u8, "call_indirect");
+            };
+            defer self.alloc.free(callee);
+            const args = try self.armCallArgs();
+            defer self.alloc.free(args);
+            try self.emit("x0 = {s}({s});", .{ callee, args });
+            self.x0_written = true;
+            self.aapcs_written = @splat(false);
+            self.clearPending();
+            return;
+        }
+        if (std.mem.eql(u8, m, "b")) {
+            try self.armGoto(ins, idx_map);
+            return;
+        }
+        if (std.mem.startsWith(u8, m, "b.")) {
+            const cond = try self.armCondExpr(m[2..]);
+            defer self.alloc.free(cond);
+            self.clearPending();
+            if (ins.target) |t| {
+                if (idx_map.contains(t)) try self.emit("if ({s}) goto L{x};", .{ cond, t }) else
+                    try self.emit("// if ({s}) branch 0x{x} (outside this function)", .{ cond, t });
+            } else try self.emit("// conditional branch at 0x{x} (target unknown)", .{ins.addr});
+            return;
+        }
+        if (std.mem.eql(u8, m, "cbz") or std.mem.eql(u8, m, "cbnz")) {
+            if (ops.len >= 1) {
+                const r = try self.armRegName(ops[0]);
+                defer self.alloc.free(r);
+                const is_zero = std.mem.eql(u8, m, "cbz");
+                if (ins.target) |t| {
+                    if (idx_map.contains(t)) {
+                        if (is_zero) try self.emit("if (({s}) == 0) goto L{x};", .{ r, t }) else
+                            try self.emit("if (({s}) != 0) goto L{x};", .{ r, t });
+                    }
+                }
+            }
+            return;
+        }
+        if (std.mem.eql(u8, m, "tbz") or std.mem.eql(u8, m, "tbnz")) {
+            if (ops.len >= 2) {
+                const r = try self.armRegName(ops[0]);
+                defer self.alloc.free(r);
+                const bit = try self.armVal(ops[1]);
+                defer self.alloc.free(bit);
+                if (ins.target) |t| {
+                    if (idx_map.contains(t)) {
+                        if (std.mem.eql(u8, m, "tbz")) try self.emit("if ((({s} >> {s}) & 1) == 0) goto L{x};", .{ r, bit, t }) else
+                            try self.emit("if ((({s} >> {s}) & 1) != 0) goto L{x};", .{ r, bit, t });
+                    }
+                }
+            }
+            return;
+        }
+        if (std.mem.eql(u8, m, "svc")) {
+            const args = try self.armCallArgs();
+            defer self.alloc.free(args);
+            try self.emit("x0 = syscall({s});", .{args});
+            self.x0_written = true;
+            self.aapcs_written = @splat(false);
+            self.clearPending();
+            return;
+        }
+        if (std.mem.eql(u8, m, "stp") or std.mem.eql(u8, m, "ldp")) {
+            if (ops.len < 3) return;
+            var mem = try self.armParseMem(ops[2]);
+            defer self.armMemFree(&mem);
+            try self.armEmitWbPre(&mem);
+            const sz = armRegWidth(ops[0]);
+            const ty: []const u8 = if (sz == 4) "uint32_t" else "uint64_t";
+            if (std.mem.eql(u8, m, "stp")) {
+                const a = try self.armRegName(ops[0]);
+                defer self.alloc.free(a);
+                const b = try self.armRegName(ops[1]);
+                defer self.alloc.free(b);
+                try self.emit("*({s}*)({s}) = {s};", .{ ty, mem.expr, a });
+                try self.emit("*({s}*)(({s}) + {d}) = {s};", .{ ty, mem.expr, sz, b });
+            } else {
+                const a = try self.armRegName(ops[0]);
+                defer self.alloc.free(a);
+                const b = try self.armRegName(ops[1]);
+                defer self.alloc.free(b);
+                if (!std.mem.eql(u8, a, "wzr") and !std.mem.eql(u8, a, "xzr")) try self.emit("{s} = *({s}*)({s});", .{ a, ty, mem.expr });
+                if (!std.mem.eql(u8, b, "wzr") and !std.mem.eql(u8, b, "xzr")) try self.emit("{s} = *({s}*)(({s}) + {d});", .{ b, ty, mem.expr, sz });
+                self.armMarkWritten(ops[0]);
+                self.armMarkWritten(ops[1]);
+            }
+            try self.armEmitWbPost(&mem);
+            return;
+        }
+        const is_store = eqlAny(m, &.{ "str", "stur", "strb", "sturb", "strh", "sturh", "stxr", "stlxr" });
+        const is_load = eqlAny(m, &.{ "ldr", "ldur", "ldrb", "ldurb", "ldrh", "ldurh", "ldrsb", "ldursb", "ldrsh", "ldursh", "ldrsw", "ldursw", "ldxr", "ldaxr", "ldar", "ldrsw" });
+        if ((is_store or is_load) and ops.len >= 2) {
+            var mem = try self.armParseMem(ops[1]);
+            defer self.armMemFree(&mem);
+            try self.armEmitWbPre(&mem);
+            if (is_store) {
+                const v = try self.armRegName(ops[0]);
+                defer self.alloc.free(v);
+                const ty = armLoadType(m, ops[0]);
+                try self.emit("*({s}*)({s}) = {s};", .{ ty, mem.expr, v });
+            } else {
+                const d = try self.armRegName(ops[0]);
+                defer self.alloc.free(d);
+                const ty = armLoadType(m, ops[0]);
+                if (!std.mem.eql(u8, d, "wzr") and !std.mem.eql(u8, d, "xzr")) {
+                    try self.emit("{s} = *({s}*)({s});", .{ d, ty, mem.expr });
+                }
+                self.armMarkWritten(ops[0]);
+            }
+            try self.armEmitWbPost(&mem);
+            return;
+        }
+        if (std.mem.eql(u8, m, "cmp") or std.mem.eql(u8, m, "cmn") or std.mem.eql(u8, m, "tst")) {
+            if (ops.len >= 2) {
+                const l = try self.armVal(ops[0]);
+                const r0 = try self.armVal(ops[1]);
+                const r = if (std.mem.eql(u8, m, "cmn")) try std.fmt.allocPrint(self.alloc, "-( {s} )", .{r0}) else r0;
+                if (std.mem.eql(u8, m, "cmn")) self.alloc.free(r0);
+                self.setPending(.{ .lhs = l, .rhs = r, .mode = if (std.mem.eql(u8, m, "tst")) .test_and else .cmp });
+            }
+            return;
+        }
+        if (eqlAny(m, &.{ "add", "adds", "sub", "subs" }) and ops.len >= 3) {
+            const dst = try self.armRegName(ops[0]);
+            defer self.alloc.free(dst);
+            const src = try self.armVal(ops[1]);
+            defer self.alloc.free(src);
+            var arg = try self.armVal(ops[2]);
+            arg = try self.armShiftWrap(arg, ops, 3);
+            defer self.alloc.free(arg);
+            const opstr: []const u8 = if (std.mem.startsWith(u8, m, "sub")) "-" else "+";
+            if (!std.mem.eql(u8, dst, "wzr") and !std.mem.eql(u8, dst, "xzr")) {
+                try self.emit("{s} = {s} {s} {s};", .{ dst, src, opstr, arg });
+            }
+            self.armMarkWritten(ops[0]);
+            return;
+        }
+        if (eqlAny(m, &.{ "mov", "movz" }) and ops.len >= 2) {
+            const dst = try self.armRegName(ops[0]);
+            defer self.alloc.free(dst);
+            var v = try self.armVal(ops[1]);
+            v = try self.armShiftWrap(v, ops, 2);
+            defer self.alloc.free(v);
+            if (!std.mem.eql(u8, dst, "wzr") and !std.mem.eql(u8, dst, "xzr")) try self.emit("{s} = {s};", .{ dst, v });
+            self.armMarkWritten(ops[0]);
+            return;
+        }
+        if (std.mem.eql(u8, m, "movn") and ops.len >= 2) {
+            const dst = try self.armRegName(ops[0]);
+            defer self.alloc.free(dst);
+            const v = try self.armVal(ops[1]);
+            defer self.alloc.free(v);
+            try self.emit("{s} = ~{s};", .{ dst, v });
+            self.armMarkWritten(ops[0]);
+            return;
+        }
+        if (std.mem.eql(u8, m, "movk") and ops.len >= 2) {
+            const dst = try self.armRegName(ops[0]);
+            defer self.alloc.free(dst);
+            const v = try self.armVal(ops[1]);
+            defer self.alloc.free(v);
+            var shift: usize = 0;
+            if (ops.len >= 3) {
+                const shs = try self.armVal(ops[2]);
+                defer self.alloc.free(shs);
+                if (std.mem.startsWith(u8, trim(ops[2]), "lsl")) {
+                    const bare = std.mem.trim(u8, trim(ops[2])[3..], " #");
+                    shift = std.fmt.parseInt(usize, bare, 0) catch 0;
+                }
+            }
+            const mask: u64 = @as(u64, 0xffff) << @intCast(shift);
+            try self.emit("{s} = ({s} & ~0x{x}) | (({s}) << {d});", .{ dst, dst, mask, v, shift });
+            self.armMarkWritten(ops[0]);
+            return;
+        }
+        if ((eqlAny(m, &.{ "and", "ands", "orr", "eor", "bic", "orn" })) and ops.len >= 3) {
+            const dst = try self.armRegName(ops[0]);
+            defer self.alloc.free(dst);
+            const a = try self.armVal(ops[1]);
+            defer self.alloc.free(a);
+            var b = try self.armVal(ops[2]);
+            b = try self.armShiftWrap(b, ops, 3);
+            defer self.alloc.free(b);
+            const opstr: []const u8 = if (std.mem.startsWith(u8, m, "and") or std.mem.eql(u8, m, "bic")) "&" else if (std.mem.eql(u8, m, "orr") or std.mem.eql(u8, m, "orn")) "|" else "^";
+            if (std.mem.eql(u8, m, "bic")) {
+                try self.emit("{s} = {s} & ~({s});", .{ dst, a, b });
+            } else if (std.mem.eql(u8, m, "orn")) {
+                try self.emit("{s} = {s} | ~({s});", .{ dst, a, b });
+            } else {
+                try self.emit("{s} = {s} {s} {s};", .{ dst, a, opstr, b });
+            }
+            self.armMarkWritten(ops[0]);
+            return;
+        }
+        if (std.mem.eql(u8, m, "mvn") and ops.len >= 2) {
+            const dst = try self.armRegName(ops[0]);
+            defer self.alloc.free(dst);
+            const v = try self.armVal(ops[1]);
+            defer self.alloc.free(v);
+            try self.emit("{s} = ~{s};", .{ dst, v });
+            self.armMarkWritten(ops[0]);
+            return;
+        }
+        if ((std.mem.eql(u8, m, "neg") or std.mem.eql(u8, m, "negs")) and ops.len >= 2) {
+            const dst = try self.armRegName(ops[0]);
+            defer self.alloc.free(dst);
+            const v = try self.armVal(ops[1]);
+            defer self.alloc.free(v);
+            try self.emit("{s} = -({s});", .{ dst, v });
+            self.armMarkWritten(ops[0]);
+            return;
+        }
+        if (std.mem.eql(u8, m, "mul") and ops.len >= 3) {
+            const dst = try self.armRegName(ops[0]);
+            defer self.alloc.free(dst);
+            const a = try self.armVal(ops[1]);
+            defer self.alloc.free(a);
+            const b = try self.armVal(ops[2]);
+            defer self.alloc.free(b);
+            try self.emit("{s} = {s} * {s};", .{ dst, a, b });
+            self.armMarkWritten(ops[0]);
+            return;
+        }
+        if ((std.mem.eql(u8, m, "madd") or std.mem.eql(u8, m, "msub")) and ops.len >= 4) {
+            const dst = try self.armRegName(ops[0]);
+            defer self.alloc.free(dst);
+            const a = try self.armVal(ops[1]);
+            defer self.alloc.free(a);
+            const b = try self.armVal(ops[2]);
+            defer self.alloc.free(b);
+            const acc = try self.armVal(ops[3]);
+            defer self.alloc.free(acc);
+            if (std.mem.eql(u8, m, "madd")) try self.emit("{s} = {s} * {s} + {s};", .{ dst, a, b, acc }) else
+                try self.emit("{s} = {s} - {s} * {s};", .{ dst, acc, a, b });
+            self.armMarkWritten(ops[0]);
+            return;
+        }
+        if ((std.mem.eql(u8, m, "udiv") or std.mem.eql(u8, m, "sdiv")) and ops.len >= 3) {
+            const dst = try self.armRegName(ops[0]);
+            defer self.alloc.free(dst);
+            const a = try self.armVal(ops[1]);
+            defer self.alloc.free(a);
+            const b = try self.armVal(ops[2]);
+            defer self.alloc.free(b);
+            if (std.mem.eql(u8, m, "udiv")) try self.emit("{s} = {s} / {s};", .{ dst, a, b }) else
+                try self.emit("{s} = (int64_t){s} / (int64_t){s};", .{ dst, a, b });
+            self.armMarkWritten(ops[0]);
+            return;
+        }
+        if (eqlAny(m, &.{ "sxtb", "sxth", "sxtw", "uxtb", "uxth" }) and ops.len >= 2) {
+            const dst = try self.armRegName(ops[0]);
+            defer self.alloc.free(dst);
+            const v = try self.armVal(ops[1]);
+            defer self.alloc.free(v);
+            const ty: []const u8 = if (std.mem.containsAtLeast(u8, m, 1, "b")) "int8_t" else if (std.mem.containsAtLeast(u8, m, 1, "h")) "int16_t" else "int32_t";
+            try self.emit("{s} = ({s})({s});", .{ dst, ty, v });
+            self.armMarkWritten(ops[0]);
+            return;
+        }
+        if (std.mem.eql(u8, m, "csel") and ops.len >= 4) {
+            const dst = try self.armRegName(ops[0]);
+            defer self.alloc.free(dst);
+            const a = try self.armVal(ops[1]);
+            defer self.alloc.free(a);
+            const b = try self.armVal(ops[2]);
+            defer self.alloc.free(b);
+            const cond = try self.armCondExpr(trim(ops[3]));
+            defer self.alloc.free(cond);
+            self.clearPending();
+            if (!std.mem.eql(u8, cond, "flags")) try self.emit("{s} = ({s}) ? {s} : {s};", .{ dst, cond, a, b });
+            self.armMarkWritten(ops[0]);
+            return;
+        }
+        if (std.mem.eql(u8, m, "cset") and ops.len >= 2) {
+            const dst = try self.armRegName(ops[0]);
+            defer self.alloc.free(dst);
+            const cond = try self.armCondExpr(trim(ops[1]));
+            defer self.alloc.free(cond);
+            self.clearPending();
+            if (!std.mem.eql(u8, cond, "flags")) try self.emit("{s} = ({s}) ? 1 : 0;", .{ dst, cond });
+            self.armMarkWritten(ops[0]);
+            return;
+        }
+        if (eqlAny(m, &.{ "cinc", "cneg", "cinv" }) and ops.len >= 3) {
+            const dst = try self.armRegName(ops[0]);
+            defer self.alloc.free(dst);
+            const a = try self.armVal(ops[1]);
+            defer self.alloc.free(a);
+            const cond = try self.armCondExpr(trim(ops[2]));
+            defer self.alloc.free(cond);
+            self.clearPending();
+            if (!std.mem.eql(u8, cond, "flags")) {
+                if (std.mem.eql(u8, m, "cinc")) try self.emit("{s} = ({s}) ? {s} + 1 : {s};", .{ dst, cond, a, a }) else if (std.mem.eql(u8, m, "cneg")) try self.emit("{s} = ({s}) ? -({s}) : {s};", .{ dst, cond, a, a }) else
+                    try self.emit("{s} = ({s}) ? ~({s}) : {s};", .{ dst, cond, a, a });
+            }
+            self.armMarkWritten(ops[0]);
+            return;
+        }
+        if (std.mem.eql(u8, m, "extr") and ops.len >= 4) {
+            const dst = try self.armRegName(ops[0]);
+            defer self.alloc.free(dst);
+            const a = try self.armVal(ops[1]);
+            defer self.alloc.free(a);
+            const b = try self.armVal(ops[2]);
+            defer self.alloc.free(b);
+            const n = try self.armVal(ops[3]);
+            defer self.alloc.free(n);
+            const width: u64 = if (trim(ops[0])[0] == 'w') 32 else 64;
+            try self.emit("{s} = (({s} >> {s}) | ({s} << ({d} - {s})));", .{ dst, a, n, b, width, n });
+            self.armMarkWritten(ops[0]);
+            return;
+        }
+        if ((std.mem.eql(u8, m, "adr") or std.mem.eql(u8, m, "adrp")) and ops.len >= 2) {
+            const dst = try self.armRegName(ops[0]);
+            defer self.alloc.free(dst);
+            const v = try self.armVal(ops[1]);
+            defer self.alloc.free(v);
+            try self.emit("{s} = {s};", .{ dst, v });
+            self.armMarkWritten(ops[0]);
+            return;
+        }
+        if ((std.mem.startsWith(u8, m, "fcvt") or std.mem.startsWith(u8, m, "fmul") or std.mem.startsWith(u8, m, "fadd") or std.mem.startsWith(u8, m, "fdiv") or std.mem.startsWith(u8, m, "fcmp")) and ops.len > 0) {
+            try self.emit("// 0x{x}: {s} {s}", .{ ins.addr, m, ins.operands });
+            return;
+        }
+        try self.emit("// 0x{x}: {s} {s}", .{ ins.addr, m, ins.operands });
+    }
+
+
+    // ---- ARM32 (A32) subset --------------------------------------------------
+    // Condition suffixes are stripped from the mnemonic (eq/ne/cs/...) and
+    // re-emitted as `if (cond)` around branches and simple assignments.
+    // Registers keep Capstone names (r0..r12/sp/lr/pc); fp normalizes to r11.
+
+    fn arm32Split(m_in: []const u8) struct { base: []const u8, cond: ?[]const u8 } {
+        const m = trim(m_in);
+        const conds = [_][]const u8{ "eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le" };
+        for (conds) |c| {
+            if (m.len > c.len + 1 and std.mem.endsWith(u8, m, c)) {
+                const base = m[0 .. m.len - c.len];
+                if (base.len >= 2) return .{ .base = base, .cond = c };
+            }
+        }
+        return .{ .base = m, .cond = null };
+    }
+
+    fn arm32Base(m_in: []const u8) []const u8 {
+        var b = arm32Split(m_in).base;
+        const dp = [_][]const u8{ "add", "sub", "adc", "sbc", "rsb", "and", "orr", "eor", "mov", "mvn", "bic", "mul", "mla", "cmp" };
+        if (b.len > 2 and b[b.len - 1] == 's') {
+            const stem = b[0 .. b.len - 1];
+            for (dp) |d| {
+                if (std.mem.eql(u8, stem, d)) {
+                    b = stem;
+                    break;
+                }
+            }
+        }
+        return b;
+    }
+
+    fn arm32RegName(self: *State, s_in: []const u8) ![]u8 {
+        const s = trim(s_in);
+        if (std.mem.eql(u8, s, "fp")) return self.alloc.dupe(u8, "r11");
+        return self.alloc.dupe(u8, s);
+    }
+
+    fn arm32Val(self: *State, op: []const u8) ![]u8 {
+        const t = trim(op);
+        if (t.len > 0 and t[0] == '#') return self.alloc.dupe(u8, trim(t[1..]));
+        return self.arm32RegName(t);
+    }
+
+    fn arm32MarkWritten(self: *State, dst_op: []const u8) void {
+        const t = trim(dst_op);
+        var name = t;
+        if (std.mem.eql(u8, name, "fp")) name = "r11";
+        if (name.len >= 2 and name[0] == 'r') {
+            const n = std.fmt.parseInt(usize, name[1..], 10) catch return;
+            if (n == 0) self.x0_written = true;
+            if (n < 4) self.aapcs_written[n] = true;
+        }
+    }
+
+    fn arm32CallArgs(self: *State) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(self.alloc);
+        for (self.aapcs_written[0..4], 0..) |w, i| {
+            if (!w) continue;
+            if (out.items.len > 0) try out.appendSlice(self.alloc, ", ");
+            try out.print(self.alloc, "r{d}", .{i});
+        }
+        return out.toOwnedSlice(self.alloc);
+    }
+
+    fn arm32WrapLast(self: *State, cond: ?[]const u8) !void {
+        if (cond == null) return;
+        const c = try self.armCondExpr(cond.?);
+        defer self.alloc.free(c);
+        if (std.mem.eql(u8, c, "flags")) return;
+        self.clearPending();
+        const last = self.lines.items[self.lines.items.len - 1];
+        const wrapped = try std.fmt.allocPrint(self.alloc, "if ({s}) {s}", .{ c, last });
+        self.alloc.free(last);
+        self.lines.items[self.lines.items.len - 1] = wrapped;
+    }
+
+    fn arm32ParseMem(self: *State, op_in: []const u8) !ArmMem {
+        const op = trim(op_in);
+        const lb = std.mem.indexOfScalar(u8, op, '[') orelse return .{ .expr = try self.arm32Val(op) };
+        const rb = std.mem.indexOfScalarPos(u8, op, lb + 1, ']') orelse op.len;
+        const inside = op[lb + 1 .. rb];
+        const suffix = trim(op[@min(rb + 1, op.len)..]);
+        const parts = try splitOperands(self.alloc, inside);
+        defer self.alloc.free(parts);
+        if (parts.len == 0) return .{ .expr = try self.alloc.dupe(u8, "0") };
+        const base = try self.arm32RegName(parts[0]);
+        errdefer self.alloc.free(base);
+        var expr = try self.alloc.dupe(u8, base);
+        errdefer self.alloc.free(expr);
+        var imm_text: ?[]const u8 = null;
+        var pi: usize = 1;
+        while (pi < parts.len) : (pi += 1) {
+            const part = trim(parts[pi]);
+            if (part.len > 0 and part[0] == '#') {
+                imm_text = trim(part[1..]);
+                if (std.mem.eql(u8, suffix, "!")) {
+                    // pre-index: base moves first
+                } else if (imm_text.?[0] == '-') {
+                    const joined = try std.fmt.allocPrint(self.alloc, "{s} - {s}", .{ expr, imm_text.?[1..] });
+                    self.alloc.free(expr);
+                    expr = joined;
+                } else {
+                    const joined = try std.fmt.allocPrint(self.alloc, "{s} + {s}", .{ expr, imm_text.? });
+                    self.alloc.free(expr);
+                    expr = joined;
+                }
+            } else {
+                const reg = try self.arm32RegName(part);
+                defer self.alloc.free(reg);
+                var joined = try std.fmt.allocPrint(self.alloc, "{s} + {s}", .{ expr, reg });
+                if (pi + 1 < parts.len) {
+                    const sh = trim(parts[pi + 1]);
+                    if (std.mem.startsWith(u8, sh, "lsl")) {
+                        const n2 = trim(sh[3..]);
+                        const nn = if (n2.len > 0 and n2[0] == '#') trim(n2[1..]) else n2;
+                        const j2 = try std.fmt.allocPrint(self.alloc, "({s} << {s})", .{ joined, nn });
+                        self.alloc.free(joined);
+                        joined = j2;
+                        pi += 1;
+                    } else if (std.mem.startsWith(u8, sh, "lsl") == false and sh.len > 0 and (sh[0] == 'l' or sh[0] == 'r' or sh[0] == 'a')) {
+                        pi += 1;
+                    }
+                }
+                self.alloc.free(expr);
+                expr = joined;
+            }
+        }
+        var m = ArmMem{ .expr = expr };
+        if (std.mem.eql(u8, suffix, "!") and imm_text != null) {
+            m.wb_reg = base;
+            m.wb_delta = try self.alloc.dupe(u8, imm_text.?);
+            m.wb_pre = true;
+        } else if (std.mem.startsWith(u8, suffix, ",")) {
+            const d = trim(suffix[1..]);
+            if (d.len > 0 and d[0] == '#') {
+                m.wb_reg = base;
+                m.wb_delta = try self.alloc.dupe(u8, trim(d[1..]));
+            }
+        }
+        if (m.wb_reg == null) {
+            m.wb_reg = base;
+        } else if (!std.mem.eql(u8, m.wb_reg.?, base)) {
+            self.alloc.free(base);
+        }
+        return m;
+    }
+
+    fn arm32RegList(self: *State, operands: []const u8) ![][]const u8 {
+        const lb = std.mem.indexOfScalar(u8, operands, '{') orelse return self.alloc.alloc([]const u8, 0);
+        const rb = std.mem.indexOfScalarPos(u8, operands, lb + 1, '}') orelse operands.len;
+        const inside = operands[lb + 1 .. rb];
+        var out: std.ArrayList([]const u8) = .empty;
+        errdefer out.deinit(self.alloc);
+        var it = std.mem.tokenizeScalar(u8, inside, ',');
+        while (it.next()) |tok| {
+            const t = std.mem.trim(u8, tok, " \t");
+            if (t.len == 0) continue;
+            // ranges like r4-r6 expand
+            if (std.mem.indexOfScalar(u8, t, '-')) |dash| {
+                const a = try self.arm32RegName(std.mem.trim(u8, t[0..dash], " "));
+                defer self.alloc.free(a);
+                const b = try self.arm32RegName(std.mem.trim(u8, t[dash + 1 ..], " "));
+                defer self.alloc.free(b);
+                const na = std.fmt.parseInt(usize, a[1..], 10) catch 0;
+                const nb = std.fmt.parseInt(usize, b[1..], 10) catch na;
+                var k = na;
+                while (k <= nb) : (k += 1) {
+                    try out.append(self.alloc, try std.fmt.allocPrint(self.alloc, "r{d}", .{k}));
+                }
+            } else {
+                try out.append(self.alloc, try self.arm32RegName(t));
+            }
+        }
+        return out.toOwnedSlice(self.alloc);
+    }
+
+    fn translateArm32(self: *State, ins: *const Insn, idx_map: *const std.AutoHashMap(u64, usize)) !void {
+        const ops = try splitOperands(self.alloc, ins.operands);
+        defer self.alloc.free(ops);
+        const split = arm32Split(ins.mnemonic);
+        const m = arm32Base(ins.mnemonic);
+        const cond = split.cond;
+
+        if (std.mem.eql(u8, m, "nop")) return;
+
+        if (std.mem.eql(u8, m, "push") or std.mem.eql(u8, m, "stmdb")) {
+            const regs = try self.arm32RegList(ins.operands);
+            defer {
+                for (regs) |r| self.alloc.free(r);
+                self.alloc.free(regs);
+            }
+            if (regs.len == 0) return;
+            try self.emit("sp -= {d};", .{regs.len * 4});
+            for (regs, 0..) |r, i| {
+                try self.emit("*({s}*)((sp + {d})) = {s};", .{ self.ptrType(), i * 4, r });
+            }
+            try self.arm32WrapLast(cond);
+            return;
+        }
+        if (std.mem.eql(u8, m, "pop") or std.mem.eql(u8, m, "ldmia") or std.mem.eql(u8, m, "ldm")) {
+            const regs = try self.arm32RegList(ins.operands);
+            defer {
+                for (regs) |r| self.alloc.free(r);
+                self.alloc.free(regs);
+            }
+            if (regs.len == 0) return;
+            var has_pc = false;
+            for (regs, 0..) |r, i| {
+                if (std.mem.eql(u8, r, "pc")) {
+                    has_pc = true;
+                    continue;
+                }
+                try self.emit("{s} = *({s}*)((sp + {d}));", .{ r, self.ptrType(), i * 4 });
+                self.arm32MarkWritten(r);
+            }
+            try self.emit("sp += {d};", .{regs.len * 4});
+            if (has_pc) {
+                if (self.x0_written) {
+                    try self.emit("return r0;", .{});
+                    self.has_value_return = true;
+                } else try self.emit("return;", .{});
+            }
+            return;
+        }
+        if (std.mem.eql(u8, m, "bx")) {
+            if (ops.len > 0 and std.mem.eql(u8, trim(ops[0]), "lr")) {
+                if (self.x0_written) {
+                    try self.emit("return r0;", .{});
+                    self.has_value_return = true;
+                } else try self.emit("return;", .{});
+                return;
+            }
+            if (ins.target) |t| {
+                if (idx_map.contains(t)) try self.emit("goto L{x};", .{t}) else
+                    try self.emit("// branch to 0x{x} (outside this function)", .{t});
+            } else if (ops.len > 0) {
+                const r = try self.arm32RegName(ops[0]);
+                defer self.alloc.free(r);
+                try self.emit("goto *({s});", .{r});
+            }
+            return;
+        }
+        if (std.mem.eql(u8, m, "bl") or std.mem.eql(u8, m, "blx")) {
+            const callee = blk: {
+                if (ins.target) |t| break :blk try self.nameForTarget(t);
+                break :blk try self.alloc.dupe(u8, "call_indirect");
+            };
+            defer self.alloc.free(callee);
+            const args = try self.arm32CallArgs();
+            defer self.alloc.free(args);
+            try self.emit("r0 = {s}({s});", .{ callee, args });
+            self.x0_written = true;
+            self.aapcs_written = @splat(false);
+            self.clearPending();
+            return;
+        }
+        if (std.mem.eql(u8, m, "b")) {
+            if (cond) |c| {
+                const cexpr = try self.armCondExpr(c);
+                defer self.alloc.free(cexpr);
+                self.clearPending();
+                if (ins.target) |t| {
+                    if (idx_map.contains(t)) try self.emit("if ({s}) goto L{x};", .{ cexpr, t }) else
+                        try self.emit("// if ({s}) branch 0x{x} (outside this function)", .{ cexpr, t });
+                }
+            } else if (ins.target) |t| {
+                if (idx_map.contains(t)) try self.emit("goto L{x};", .{t}) else
+                    try self.emit("// branch to 0x{x} (outside this function)", .{t});
+            }
+            return;
+        }
+        if (std.mem.eql(u8, m, "svc")) {
+            const args = try self.arm32CallArgs();
+            defer self.alloc.free(args);
+            try self.emit("r0 = syscall({s});", .{args});
+            self.x0_written = true;
+            self.aapcs_written = @splat(false);
+            self.clearPending();
+            return;
+        }
+        if (std.mem.eql(u8, m, "mov") and ops.len >= 2 and std.mem.eql(u8, trim(ops[0]), "pc")) {
+            if (std.mem.eql(u8, trim(ops[1]), "lr")) {
+                if (self.x0_written) {
+                    try self.emit("return r0;", .{});
+                    self.has_value_return = true;
+                } else try self.emit("return;", .{});
+                return;
+            }
+        }
+        const is_store = eqlAny(m, &.{ "str", "strb", "strh", "strd" });
+        const is_load = eqlAny(m, &.{ "ldr", "ldrb", "ldrh", "ldrsb", "ldrsh", "ldrd" });
+        if ((is_store or is_load) and ops.len >= 2) {
+            var mem = try self.arm32ParseMem(ops[1]);
+            defer self.armMemFree(&mem);
+            try self.armEmitWbPre(&mem);
+            const ty: []const u8 = blk: {
+                if (std.mem.containsAtLeast(u8, m, 1, "sb")) break :blk "int8_t";
+                if (std.mem.containsAtLeast(u8, m, 1, "sh")) break :blk "int16_t";
+                if (std.mem.endsWith(u8, m, "b")) break :blk "uint8_t";
+                if (std.mem.endsWith(u8, m, "h")) break :blk "uint16_t";
+                break :blk self.ptrType();
+            };
+            if (is_store) {
+                const v = try self.arm32RegName(ops[0]);
+                defer self.alloc.free(v);
+                try self.emit("*({s}*)({s}) = {s};", .{ ty, mem.expr, v });
+            } else {
+                const dreg = try self.arm32RegName(ops[0]);
+                defer self.alloc.free(dreg);
+                try self.emit("{s} = *({s}*)({s});", .{ dreg, ty, mem.expr });
+                self.arm32MarkWritten(ops[0]);
+            }
+            try self.armEmitWbPost(&mem);
+            try self.arm32WrapLast(cond);
+            return;
+        }
+        if (eqlAny(m, &.{ "cmp", "cmn", "tst", "teq" }) and ops.len >= 2) {
+            const l = try self.arm32Val(ops[0]);
+            const r0 = try self.arm32Val(ops[1]);
+            const r = if (std.mem.eql(u8, m, "cmn")) try std.fmt.allocPrint(self.alloc, "-( {s} )", .{r0}) else r0;
+            if (std.mem.eql(u8, m, "cmn")) self.alloc.free(r0);
+            self.setPending(.{ .lhs = l, .rhs = r, .mode = if (std.mem.eql(u8, m, "tst") or std.mem.eql(u8, m, "teq")) .test_and else .cmp });
+            return;
+        }
+        if ((std.mem.eql(u8, m, "mov") or std.mem.eql(u8, m, "movw")) and ops.len >= 2) {
+            const dst = try self.arm32RegName(ops[0]);
+            defer self.alloc.free(dst);
+            var v = try self.arm32Val(ops[1]);
+            v = try self.armShiftWrap(v, ops, 2);
+            defer self.alloc.free(v);
+            try self.emit("{s} = {s};", .{ dst, v });
+            self.arm32MarkWritten(ops[0]);
+            try self.arm32WrapLast(cond);
+            return;
+        }
+        if (std.mem.eql(u8, m, "movt") and ops.len >= 2) {
+            const dst = try self.arm32RegName(ops[0]);
+            defer self.alloc.free(dst);
+            const v = try self.arm32Val(ops[1]);
+            defer self.alloc.free(v);
+            try self.emit("{s} = ({s} & ~0xffff) | (({s}) << 16);", .{ dst, dst, v });
+            self.arm32MarkWritten(ops[0]);
+            try self.arm32WrapLast(cond);
+            return;
+        }
+        if (std.mem.eql(u8, m, "mvn") and ops.len >= 2) {
+            const dst = try self.arm32RegName(ops[0]);
+            defer self.alloc.free(dst);
+            const v = try self.arm32Val(ops[1]);
+            defer self.alloc.free(v);
+            try self.emit("{s} = ~{s};", .{ dst, v });
+            self.arm32MarkWritten(ops[0]);
+            try self.arm32WrapLast(cond);
+            return;
+        }
+        if (eqlAny(m, &.{ "add", "sub", "adc", "sbc", "rsb", "and", "orr", "eor", "bic" }) and ops.len >= 2) {
+            const dst = try self.arm32RegName(ops[0]);
+            defer self.alloc.free(dst);
+            var src: []u8 = undefined;
+            var arg: []u8 = undefined;
+            var arg_at: usize = 2;
+            if (ops.len >= 3) {
+                src = try self.arm32Val(ops[1]);
+                arg = try self.arm32Val(ops[2]);
+            } else {
+                src = try self.alloc.dupe(u8, dst);
+                arg = try self.arm32Val(ops[1]);
+                arg_at = 2;
+            }
+            defer self.alloc.free(src);
+            arg = try self.armShiftWrap(arg, ops, arg_at);
+            defer self.alloc.free(arg);
+            const rsb = std.mem.eql(u8, m, "rsb");
+            const lhs: []const u8 = if (rsb) arg else src;
+            const rhs: []const u8 = if (rsb) src else arg;
+            const opstr: []const u8 = if (std.mem.startsWith(u8, m, "add") or std.mem.eql(u8, m, "adc")) "+" else if (std.mem.startsWith(u8, m, "sub") or std.mem.eql(u8, m, "sbc") or rsb) "-" else if (std.mem.startsWith(u8, m, "and") or std.mem.eql(u8, m, "bic")) "&" else if (std.mem.startsWith(u8, m, "orr")) "|" else "^";
+            if (std.mem.eql(u8, m, "bic")) {
+                try self.emit("{s} = {s} & ~({s});", .{ dst, lhs, rhs });
+            } else {
+                try self.emit("{s} = {s} {s} {s};", .{ dst, lhs, opstr, rhs });
+            }
+            self.arm32MarkWritten(ops[0]);
+            try self.arm32WrapLast(cond);
+            return;
+        }
+        if (std.mem.eql(u8, m, "mul") and ops.len >= 3) {
+            const dst = try self.arm32RegName(ops[0]);
+            defer self.alloc.free(dst);
+            const a = try self.arm32Val(ops[1]);
+            defer self.alloc.free(a);
+            const b = try self.arm32Val(ops[2]);
+            defer self.alloc.free(b);
+            try self.emit("{s} = {s} * {s};", .{ dst, a, b });
+            self.arm32MarkWritten(ops[0]);
+            try self.arm32WrapLast(cond);
+            return;
+        }
+        if (std.mem.eql(u8, m, "mla") and ops.len >= 4) {
+            const dst = try self.arm32RegName(ops[0]);
+            defer self.alloc.free(dst);
+            const a = try self.arm32Val(ops[1]);
+            defer self.alloc.free(a);
+            const b = try self.arm32Val(ops[2]);
+            defer self.alloc.free(b);
+            const acc = try self.arm32Val(ops[3]);
+            defer self.alloc.free(acc);
+            try self.emit("{s} = {s} * {s} + {s};", .{ dst, a, b, acc });
+            self.arm32MarkWritten(ops[0]);
+            try self.arm32WrapLast(cond);
+            return;
+        }
+        if ((std.mem.eql(u8, m, "sdiv") or std.mem.eql(u8, m, "udiv")) and ops.len >= 3) {
+            const dst = try self.arm32RegName(ops[0]);
+            defer self.alloc.free(dst);
+            const a = try self.arm32Val(ops[1]);
+            defer self.alloc.free(a);
+            const b = try self.arm32Val(ops[2]);
+            defer self.alloc.free(b);
+            if (std.mem.eql(u8, m, "udiv")) try self.emit("{s} = {s} / {s};", .{ dst, a, b }) else
+                try self.emit("{s} = (int32_t){s} / (int32_t){s};", .{ dst, a, b });
+            self.arm32MarkWritten(ops[0]);
+            try self.arm32WrapLast(cond);
+            return;
+        }
+        try self.emit("// 0x{x}: {s} {s}", .{ ins.addr, ins.mnemonic, ins.operands });
+    }
+
 };
+
+fn arm32BaseFree(m_in: []const u8) []const u8 {
+    const m = trim(m_in);
+    const conds = [_][]const u8{ "eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le" };
+    var b: []const u8 = m;
+    for (conds) |c| {
+        if (m.len > c.len + 1 and std.mem.endsWith(u8, m, c)) {
+            b = m[0 .. m.len - c.len];
+            break;
+        }
+    }
+    const dp = [_][]const u8{ "add", "sub", "adc", "sbc", "rsb", "and", "orr", "eor", "mov", "mvn", "bic", "mul", "mla", "cmp" };
+    if (b.len > 2 and b[b.len - 1] == 's') {
+        const stem = b[0 .. b.len - 1];
+        for (dp) |d| {
+            if (std.mem.eql(u8, stem, d)) {
+                b = stem;
+                break;
+            }
+        }
+    }
+    return b;
+}
+
+fn isArm32Transfer(m_in: []const u8, operands: []const u8) bool {
+    const b = arm32BaseFree(m_in);
+    if (std.mem.eql(u8, b, "b") or std.mem.eql(u8, b, "bx")) return true;
+    if ((std.mem.eql(u8, b, "pop") or std.mem.startsWith(u8, b, "ldm")) and std.mem.indexOf(u8, operands, "pc") != null) return true;
+    if (std.mem.eql(u8, b, "mov") and std.mem.startsWith(u8, std.mem.trim(u8, operands, " "), "pc,")) return true;
+    return false;
+}
+fn isArmCondBranch(m: []const u8) bool {
+    return std.mem.startsWith(u8, m, "b.");
+}
+fn isArmTransfer(m: []const u8) bool {
+    return std.mem.eql(u8, m, "b") or isArmCondBranch(m) or std.mem.eql(u8, m, "cbz") or
+        std.mem.eql(u8, m, "cbnz") or std.mem.eql(u8, m, "tbz") or std.mem.eql(u8, m, "tbnz") or
+        std.mem.eql(u8, m, "ret") or std.mem.eql(u8, m, "br");
+}
+fn isArmBranch(m: []const u8) bool {
+    return std.mem.eql(u8, m, "b") or isArmCondBranch(m) or std.mem.eql(u8, m, "cbz") or
+        std.mem.eql(u8, m, "cbnz") or std.mem.eql(u8, m, "tbz") or std.mem.eql(u8, m, "tbnz");
+}
 
 pub fn decompile(
     alloc: Allocator,
@@ -825,7 +1905,7 @@ pub fn decompile(
     func_size: u64,
     name_hint: []const u8,
 ) NativeError![]u8 {
-    if (bin.arch != .x86 and bin.arch != .x86_64) return error.UnsupportedArch;
+    if (bin.arch != .x86 and bin.arch != .x86_64 and bin.arch != .aarch64 and bin.arch != .arm) return error.UnsupportedArch;
     const insns = disasm.disasmFunction(alloc, bin, addr, func_size, MAX_INSNS) catch |e| switch (e) {
         error.UnsupportedArch => return error.UnsupportedArch,
         error.BadAddress => return error.BadAddress,
@@ -838,7 +1918,7 @@ pub fn decompile(
     var st = State{ .alloc = alloc, .bin = bin };
     defer st.deinit();
     try st.build(insns);
-    try st.structure();
+    if (bin.arch != .aarch64 and bin.arch != .arm) try st.structure();
 
     const name = try sanitizeName(alloc, if (name_hint.len > 0) name_hint else blk: {
         var buf: [32]u8 = undefined;
@@ -849,7 +1929,13 @@ pub fn decompile(
 
     var w = W.init(alloc);
     errdefer w.deinit();
-    try w.writer.writeAll("// aire native decompile: x86 lifter over Capstone (heuristic, see VERIFICATION.md)\n");
+    if (bin.arch == .aarch64) {
+        try w.writer.writeAll("// aire native decompile: AArch64 lifter over Capstone (heuristic subset, see VERIFICATION.md)\n");
+    } else if (bin.arch == .arm) {
+        try w.writer.writeAll("// aire native decompile: ARM32 (A32) lifter over Capstone (heuristic subset, see VERIFICATION.md)\n");
+    } else {
+        try w.writer.writeAll("// aire native decompile: x86 lifter over Capstone (heuristic, see VERIFICATION.md)\n");
+    }
     try w.writer.print("{s} {s}()\n{{\n", .{ if (st.has_value_return) "uint64_t" else "void", name });
     if (st.need_tmp) {
         try w.writer.print("    {s} _tmp;\n", .{st.ptrType()});
@@ -1376,11 +2462,11 @@ test "native decompile: do-while, while and while(1) structure; shared head stay
     }
 }
 
-test "native decompile rejects non-x86 architectures" {
+test "native decompile rejects architectures without a lifter" {
     const alloc = std.testing.allocator;
     const bytes = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     const maps = [_]model.Map{.{ .va = 0x1000, .mem_size = bytes.len, .file_off = 0, .file_size = bytes.len, .rights = 5 }};
-    const bin = makeBin(&bytes, &maps, .aarch64, &.{});
+    const bin = makeBin(&bytes, &maps, .armthumb, &.{});
     try std.testing.expectError(error.UnsupportedArch, decompile(alloc, &bin, 0x1000, bytes.len, ""));
 }
 
@@ -1409,4 +2495,76 @@ test "native decompile: indirect jmp keeps jump-table case blocks" {
     defer alloc.free(code);
     try expectContains(code, "goto *(rax);");
     try expectContains(code, "L1010:");
+}
+
+test "native decompile: aarch64 prologue, mov, cmp/b.eq, epilogue" {
+    const alloc = std.testing.allocator;
+    // sub sp,sp,#0x20; stp x29,x30,[sp,#0x10]; mov w0,#1; cmp w0,#0;
+    // b.eq +8 (to add); nop; add w0,w0,#1; add sp,sp,#0x20; ret
+    const bytes = [_]u8{
+        0xff, 0x83, 0x00, 0xd1, // 1000 sub sp, sp, #0x20
+        0xfd, 0x7b, 0x01, 0xa9, // 1004 stp x29, x30, [sp, #0x10]
+        0x20, 0x00, 0x80, 0x52, // 1008 mov w0, #1
+        0x1f, 0x00, 0x00, 0x71, // 100c cmp w0, #0
+        0x40, 0x00, 0x00, 0x54, // 1010 b.eq +8 -> 1018
+        0x1f, 0x20, 0x03, 0xd5, // 1014 nop
+        0x00, 0x04, 0x00, 0x11, // 1018 add w0, w0, #1
+        0xff, 0x83, 0x00, 0x91, // 101c add sp, sp, #0x20
+        0xc0, 0x03, 0x5f, 0xd6, // 1020 ret
+    };
+    const maps = [_]model.Map{.{ .va = 0x1000, .mem_size = bytes.len, .file_off = 0, .file_size = bytes.len, .rights = 5 }};
+    const bin = makeBin(&bytes, &maps, .aarch64, &.{});
+    const code = try decompile(alloc, &bin, 0x1000, bytes.len, "armfn");
+    defer alloc.free(code);
+    try expectContains(code, "AArch64 lifter");
+    try expectContains(code, "w0 = 1;");
+    try expectContains(code, "if (((w0) == (0))) goto L1018;");
+    try expectContains(code, "w0 = w0 + 1;");
+    try expectContains(code, "return x0;");
+    try expectContains(code, "*(uint64_t*)(sp + 0x10) = x29;");
+}
+
+test "native decompile: aarch64 call tracks AAPCS args" {
+    const alloc = std.testing.allocator;
+    // mov w0,#5; bl +8 (outside body); ret  -- helper bytes via known encodings
+    const bytes = [_]u8{
+        0x20, 0x00, 0xa0, 0x52, // mov w0, #5
+        0x03, 0x00, 0x00, 0x94, // bl +12 -> 0x1010 (outside, sub_1010)
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+    };
+    const maps = [_]model.Map{.{ .va = 0x1000, .mem_size = bytes.len, .file_off = 0, .file_size = bytes.len, .rights = 5 }};
+    const bin = makeBin(&bytes, &maps, .aarch64, &.{});
+    const code = try decompile(alloc, &bin, 0x1000, bytes.len, "armcall");
+    defer alloc.free(code);
+    try expectContains(code, "x0 = sub_1010(x0);");
+    try expectContains(code, "return x0;");
+}
+
+test "native decompile: A32 push/mov/mul/add/pop-pc lifecycle" {
+    const alloc = std.testing.allocator;
+    // helper() from an arm-linux-musleabihf build:
+    // push {fp, lr}; mov fp, sp; sub sp, sp, #4; str r0, [sp]; ldr r0, [sp];
+    // movw r1, #3; mul r0, r0, r1; add r0, r0, #1; mov sp, fp; pop {fp, pc}
+    const bytes = [_]u8{
+        0x00, 0x48, 0x2d, 0xe9, // push {fp, lr}
+        0x0d, 0xb0, 0xa0, 0xe1, // mov fp, sp
+        0x04, 0xd0, 0x4d, 0xe2, // sub sp, sp, #4
+        0x00, 0x00, 0x8d, 0xe5, // str r0, [sp]
+        0x00, 0x00, 0x9d, 0xe5, // ldr r0, [sp]
+        0x03, 0x10, 0x00, 0xe3, // movw r1, #3
+        0x90, 0x01, 0x00, 0xe0, // mul r0, r0, r1
+        0x01, 0x00, 0x80, 0xe2, // add r0, r0, #1
+        0x0b, 0xd0, 0xa0, 0xe1, // mov sp, fp
+        0x00, 0x88, 0xbd, 0xe8, // pop {fp, pc}
+    };
+    const maps = [_]model.Map{.{ .va = 0x8000, .mem_size = bytes.len, .file_off = 0, .file_size = bytes.len, .rights = 5 }};
+    const bin = makeBin(&bytes, &maps, .arm, &.{});
+    const code = try decompile(alloc, &bin, 0x8000, bytes.len, "helper");
+    defer alloc.free(code);
+    try expectContains(code, "ARM32 (A32) lifter");
+    try expectContains(code, "r11 = sp;");
+    try expectContains(code, "r1 = 3;");
+    try expectContains(code, "r0 = r0 * r1;");
+    try expectContains(code, "r0 = r0 + 1;");
+    try expectContains(code, "return r0;");
 }

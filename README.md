@@ -11,19 +11,25 @@ One binary, two fronts: CLI and MCP over stdio. Zero Zig dependencies
 zig build -Doptimize=ReleaseFast
 # binary: zig-out/bin/aire
 zig build test                    # 65 unit tests
-scripts/ci.sh                     # self-contained: builds fixtures + 52 checks
+scripts/ci.sh                     # self-contained: builds fixtures + 54 checks
+scripts/dbg-smoke.sh              # debugger integration: breakpoints, regs, disas, examine
+scripts/bench.sh                  # aire vs grep on a fixed corpus (hit counts must agree)
 scripts/smoke.sh                  # optional: same checks against real samples on disk
 ```
 
 Requirements: Zig 0.17.1, `libcapstone.so.5` (`-lcapstone`), libc.
-`decompile` uses the built-in x86/x86_64 lifter first (`src/native_decompile.zig`, no subprocess) and shells out to `rizin` with `rz-ghidra` only for other architectures or undecodable entries
-(`pdg`), falling back to `rizin` `pdf` when the plugin is missing. The native engine covers x86/x86_64 only; its limits are listed under Known limits in `VERIFICATION.md`.
+`decompile` uses only built-in lifters (`src/native_decompile.zig`, in-process, no subprocess of any kind): x86/x86_64 full subset, an AArch64 subset (prologue/epilogue, calls, branches, loads/stores, arithmetic, conditional select), and an ARM32/A32 subset (push/pop lists, calls, cond-suffixed branches/data ops, loads/stores, arithmetic). Other architectures and undecodable entries report `kind: "unavailable"`. Engine limits are listed under Known limits in `VERIFICATION.md`.
 
 ## CLI
 
 ```
 aire <file> <op> [flags]
 aire mcp                          # MCP JSON-RPC server over stdio
+aire dbg [--batch] [-ex CMD]... <file> [inferior args]   # native ptrace debugger (GDB-shaped)
+aire <file> dbg ...
+aire script <scriptfile> [k=v...]                        # batch RE scripts (no python/bash glue)
+aire ws <dir> find_bytes|find_text|strings|survey        # parallel search over a whole tree
+aire shell [file]                                     # interactive RE session (open/ls/cd/cat + all ops)
 ```
 
 | op | purpose |
@@ -49,7 +55,9 @@ aire mcp                          # MCP JSON-RPC server over stdio
 | `rename` | persist a name for `--addr` in `<path>.aire.json` (sha256-bound sidecar, applied on open) |
 | `comment` | persist a comment for `--addr` in the same sidecar; shown by disasm on that instruction |
 | `decrypt_strings` | static hunt for single-byte-encrypted strings (xor/additive): key scoring per window, vowel-rich run verification |
-| `decompile` | function dossier (native x86 lifter, rizin+rz-ghidra fallback): callees, callers, grep |
+| `decompile` | function dossier (built-in native lifters: x86/x86_64 + AArch64 + ARM32 subsets): callees, callers, grep |
+| `find_bytes` | raw AOB search over the whole file (headers/overlay included): `matches` by file `offset` + `addr`/`section` when mapped; pattern `"48 8B ??"` or continuous hex `"488B"` |
+| `find_text` | literal text search over the whole raw file (overlaps included); `--ignore-case` folds ASCII case |
 
 Flags: `--json --offset N --limit N --min N --addr 0x.. --len N
 --max-insns N --pattern "48 8B ??" --rip N --unique --profile triage|readonly
@@ -108,16 +116,99 @@ aire game.exe survey --json
   `truncated: true`.
 * CLI `--json` and MCP `tools/call` return byte-identical payloads.
 
+## Interactive shell (`aire shell`)
+
+Persistent RE session on one binary: `open`, `close`, `cd`, `ls`,
+`cat`, `let` (expressions evaluated), `set <flags>`,
+`for`/`while`/`if` blocks with `> ` continuation prompts,
+`run <script.aire>`, `!cmd` escape, any op line, `dbg` hint,
+`help`. Prompt shows the loaded file;
+input lines are appended to `~/.aire_history`. This plus
+`aire script` covers the shell/python glue roles.
+
+See `examples/` for a complete aire-only RE project layout
+(triage script, hunt script, dbg command file).
+
+## Workspace search (`aire ws`)
+
+Whole-tree search for big projects — parallel (one worker per core,
+capped at 16), sorted output, caps everywhere:
+
+```bash
+aire ws ~/proj find_bytes "48 8B ??" --limit 50
+aire ws ~/proj find_text "/decrypt" --ignore-case
+aire ws ~/proj strings "http" --json
+aire ws ~/proj survey            # one line per parseable binary
+```
+
+`find_*` treats every regular file as raw bytes (binaries, dumps,
+non-loadable files). Flags: `--json --limit N --max-files N
+--threads N --ext .so,.dll`.
+
+## Scripts (`aire script`)
+
+Line-based batch scripts replace python/bash glue:
+
+```
+# triage.aire
+let T = /bin/ls
+file $T
+info
+set --json
+survey
+find_bytes "48 8B 05" --limit 5
+echo done $T
+```
+
+`file`, `let`/`$VAR` (integer expressions evaluated when they parse),
+`for NAME in LO..HI` / `while <expr>` / `if <expr> ... else ... end`
+blocks (1M iteration cap), `set <flags>`, any op line, `cd`, `pwd`,
+`echo`, `!shell cmd...` (escape hatch), `exit [code]`. Forms: `aire script
+f.aire [k=v...]`, `aire script -c 'line' ...`, `aire script --stdin`.
+
+## Debugger (`aire dbg`)
+
+Native Linux x86_64 ptrace debugger in the GDB shape — no external
+debugger needed for instruction-level work:
+
+```bash
+aire dbg --batch -ex "break main" -ex run -ex "print \$rip" target
+aire target dbg -ex "break *0x401000" -ex run -ex stepi -ex "x/4xw \$rip"
+```
+
+Commands: `run continue stepi nexti finish jump break tbreak delete
+disable enable info registers|threads|breakpoints|functions|line print x disas set
+thread <id>
+$reg kill attach detach file xrefs_to cfg callgraph decompile help
+quit`. Breakpoints are int3 patches, PIE slides are read from
+`/proc/<pid>/maps` after exec, disassembly is live memory through the
+same capstone shim. `-ex`, `--batch`, `-q`, `--args`, `--` like GDB.
+Threads are followed (clone/fork events): `info threads` lists
+them, `thread <id>` switches (breakpoints are process-wide int3
+patches; registers/memory follow the current thread).
+Hardware watchpoints are supported (`watch`/`rwatch`/`awatch`
+on DR0-DR3, max 4 enabled, old/new values printed on hit;
+`disable`/`enable`/`delete` shared with breakpoints).
+DWARF variables and lines (ELF64, DWARF32 v4/v5): `.debug_info`
+variables resolve by name in `print`/`watch`, including
+`.debug_loclists` (`DW_LLE_*` entries, so optimized-code locations
+work) and `.debug_rnglists` scopes. The `.debug_line` row program
+backs `info line [addr]` (current PC when omitted) and shows
+`file:line` on stops. Still out of scope: DWARF64, split
+DWARF/`.dwp`.
+
 ## MCP
 
 `aire mcp` speaks JSON-RPC 2.0 over stdin/stdout, one message per line.
 
 * `initialize`, `notifications/initialized`, `notifications/cancelled`, `ping`
-* `tools/list` — 22 tools
+* `tools/list` — 24 tools
 * `tools/call` — every op above, same params as the CLI flags
 * the last parsed binary is cached in-process (validated by path+size+mtime), so paged walks over a large file do not re-parse it per call
 * `resources/list`, `resources/templates/list`, `prompts/list` — empty lists
   (advertised in capabilities; no server-side resources exist)
+
+AI agents: read `examples/MCP-AI.md` first - workflow, tool recipes, hard rules.
 
 Errors: `-32700` parse, `-32600` invalid request, `-32601` unknown method,
 `-32602` bad params, `-32001` backend failure (file/parse/tool).
@@ -153,8 +244,8 @@ Two layers, no network and no samples required for the first:
   `{schema_version, path, addr, depth, requested_max, truncated_graph, functions}`.
   Each entry: `addr, depth, size, name, backend, kind, callers[], callees[],
   code, code_truncated` (bodies over 96 KB are cut and flagged).
-  `kind` is `native` (built-in lifter), `decompile` (rz-ghidra), `disassembly` (pdf fallback),
-  `skipped_large` (function > 32 KB in a batch), `timeout`, or `unavailable`.
+  `kind` is `native` (built-in lifter) or `unavailable` (non-x86 arch or
+  undecodable body).
   Forward conditional branches whose target label has exactly one incoming
   edge are structured into `if (!(cond)) { ... }` / `if/else` blocks;
   loops, shared labels and jump tables stay as goto (see `VERIFICATION.md`).
@@ -163,7 +254,7 @@ Two layers, no network and no samples required for the first:
   `--name` renames the root before decompiling, `--grep TEXT` with no `--addr`
   searches decompiled bodies of the largest functions and returns
   `{addr, name, size, snippet}` per match.
-* The rizin fallback is time-boxed (`timeout(1)`, 12 s + 2 s per function, max 90 s); the native lifter has no subprocess and finishes in milliseconds on ordinary functions.
+* The lifter runs in-process with no subprocess and finishes in milliseconds on ordinary functions.
   completed functions are still returned when the box expires.
 * Mach-O: thin 32/64 and fat slices (`slices`, `--slice N`); export trie and
   chained fixups are decoded, so stripped dylibs still list exports/imports.
@@ -200,4 +291,4 @@ Median of 5–7 runs, ReleaseFast, fixtures described in `VERIFICATION.md`:
 | `relocs` on 15 MB PE (25 141) | ~25 ms |
 | `decompile` one function (/bin/ls) | ~0.5 s |
 | `decompile` one function (15 MB PE) | ~1.6 s |
-| `decompile` dossier, 8 functions, one rizin process | up to the 90 s box |
+| `decompile` dossier, 8 functions, native lifter | milliseconds per function |

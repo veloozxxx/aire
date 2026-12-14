@@ -1,0 +1,60 @@
+# triage.aire -- one-shot static triage of a single binary, aire only.
+# Run:  aire script examples/triage.aire TARGET=<path>
+#   e.g. aire script examples/triage.aire TARGET=/bin/ls
+# Vars: $TARGET (seeded from the TARGET=... argument; override with `let` below)
+# CLI form (no script file):
+#   aire script -c 'file /bin/ls' -c 'info' -c 'survey --json'
+# Errors on a line never abort the script (src/script.zig): a bad op,
+# a missing file, or an unparseable flag prints `error: ...` to stderr
+# and the next line still runs. Only `exit` stops the process.
+
+# --- target -------------------------------------------------------------------
+# Seeded by TARGET=<path> on the command line. If you run this file without
+# the argument, uncomment the next line to use a default target.
+# let TARGET = /bin/ls
+file $TARGET
+
+# --- 1. identity: format, arch, entrypoint, sha256, packed/stripped flags -----
+echo === info $TARGET ===
+info
+
+# --- 2. one-shot survey (info + sections + strings + counts), JSON ------------
+# --json is per-line here; it does NOT leak into later ops unless you `set` it.
+echo === survey --json ===
+survey --json
+
+# --- 3. first functions (symbols, or .eh_frame_hdr/.pdata recovery) -----------
+# NOTE: per-line flags apply to this op only (script.zig copies the
+# persistent state, applies line flags, discards). Use `set --flag ...`
+# when you want a flag to seed every later op; line flags override it.
+echo === functions --limit 20 ===
+functions --limit 20
+
+# --- 4. imports: modules + symbols (ELF grouped by DT_NEEDED) -----------------
+echo === imports --limit 50 ===
+imports --limit 50
+
+# --- 5. suspicious-API text hunt (raw-file search, overlaps included) ---------
+# find_text searches the whole raw file, not just mapped sections, so hits in
+# .dynstr / overlays count. Repeat with your own list; each line is independent.
+echo === find_text VirtualAlloc ===
+find_text "VirtualAlloc" --limit 5
+echo === find_text CreateRemoteThread ===
+find_text "CreateRemoteThread" --limit 5
+echo === find_text WriteProcessMemory ===
+find_text "WriteProcessMemory" --limit 5
+echo === find_text NtQueryInformationProcess ===
+find_text "NtQueryInformationProcess" --limit 5
+
+# --- 6. known stub pattern (AOB): xor eax,eax; ret  (31 C0 C3) ----------------
+# find_bytes is a raw AOB search over the whole file (headers/overlay included);
+# "??" wildcards rel32/RIP displacements. Swap in your target's stub pattern.
+echo === find_bytes stub 31 C0 C3 ===
+find_bytes "31 c0 c3" --limit 5
+
+# --- 7. entrypoint disassembly (sanity: is _start/init sane?) -----------------
+echo === entry ===
+entry
+
+echo triage done $TARGET
+exit 0

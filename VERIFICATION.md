@@ -1,7 +1,7 @@
 # Verification — aire
 
 Everything below was run in this repository on this machine:
-Zig 0.17.1, ReleaseFast, libcapstone 5.0.9, rizin 0.7.3 + rz-ghidra.
+Zig 0.17.1, ReleaseFast, libcapstone 5.0.9. No external decompiler: the built-in lifter is the only engine.
 
 Reproduce the whole functional surface with one command:
 
@@ -79,7 +79,7 @@ import modules by `LC_LOAD_DYLIB`; `slices` reports one x86_64 slice and
 * `slices` — fat Mach-O slice table.
 * `bytes` — hex dump at a VA, 16-byte rows, ASCII column.
 * `entry` — disassembly at the entrypoint.
-* `decompile` — dossier; body from the native x86/x86_64 lifter (`kind: "native"`, `backend: "aire-native"`) when the arch allows, else rizin+rz-ghidra (`pdg`, `pdf` fallback).
+* `decompile` — dossier; body from the built-in x86/x86_64 lifter (`kind: "native"`, `backend: "aire-native"`); other arches/undecodable entries are `kind: "unavailable"`. No decompiler subprocess exists in the code path.
 * `cfg` — basic blocks of the function at `--addr` from the Capstone decode: `start/end/insns/term/reachable/indirect/succ/pred/ext_succ/calls` per block; `has_indirect` when a terminator's target is not in the instruction. Byte-capped like every op (`truncated` when blocks were dropped).
 * `callgraph` — BFS from `--addr` over direct callees (`callees` per node) or, with `--reverse`, over containing functions of direct callers (`callers` per node). `--depth 0` means unlimited up to `--max-funcs` (default 64).
 * `rename` — persist a display name for `--addr` in `<path>.aire.json` (sha256-bound; applied on open, so names survive across calls/sessions). Atomic tmp+rename. Sidecar names feed disasm annotations and decompile headers.
@@ -173,7 +173,7 @@ leaks and out-of-bounds access fail the suite.
 | `info` on 40 KB dylib | 1.9 ms |
 | `decompile` one function on `/bin/ls` (native) | 0.003 s |
 | `decompile` one function on the 15 MB PE (native) | 0.05 s |
-| `decompile` via rizin fallback (previous engine, same calls) | 0.52 s / 1.59 s |
+| `decompile` dossier, native lifter (in-process) | milliseconds per function |
 
 ## 8. Known limits
 
@@ -189,8 +189,7 @@ leaks and out-of-bounds access fail the suite.
 * `--section` filters `strings` and `sigscan`; other ops ignore it.
 * Native decompile covers x86/x86_64 integer code only: forward conditional branches with a
   single incoming edge are structured into `if (!(cond)) { ... }` and `if/else` diamonds, but
-  there is no rotated-loop recovery (entry jumps to the tail condition; shared/multi-edge heads stay goto), no type inference, no FP/SIMD semantics, partial-register writes collapse to the full register, unrecognised instructions become comments, and functions containing an indirect jump (jump tables) keep every block instead of pruning unreachable ones. Other arches fall back to `rizin`, which needs to be in PATH; without `rz-ghidra` it falls back to
-  `pdf`, without rizin the op fails with `-32001`. Time-boxed at 12 s + 2 s per
+  there is no rotated-loop recovery (entry jumps to the tail condition; shared/multi-edge heads stay goto), no type inference, no FP/SIMD semantics, partial-register writes collapse to the full register, unrecognised instructions become comments, and functions containing an indirect jump (jump tables) keep every block instead of pruning unreachable ones. Other architectures report `unavailable` instead of decompiling.
   function, 90 s ceiling.
 * PE delay-load modules are listed separately from normal imports, not merged.
 * `.NET` metadata is detected, not parsed.

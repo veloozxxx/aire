@@ -462,8 +462,8 @@ pub fn parse(alloc: Allocator, path: []const u8, data: []const u8, digest: [32]u
         shstrndx = try ctx.r16(62);
     } else {
         entry = try ctx.r32(24);
-        phoff = try ctx.r32(32);
-        shoff = try ctx.r32(40);
+        phoff = try ctx.r32(28);
+        shoff = try ctx.r32(32);
         phentsize = try ctx.r16(42);
         phnum = try ctx.r16(44);
         shentsize = try ctx.r16(46);
@@ -1337,4 +1337,72 @@ test "section-less ELF synthesizes sections from PT_LOAD" {
     try testing.expectEqual(@as(u64, 0x400100), bin.entrypoint);
     try testing.expectEqual(@as(u64, 0x400000), bin.load_base);
     try testing.expect(bin.flags.is_stripped);
+}
+
+test "ELF32 header offsets: phoff at 28, shoff at 32" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    // Minimal ELF32-LE: ehdr(52) + 1 phdr(32) + 3 shdrs(40) + shstrtab.
+    // e_phoff=28 and e_shoff=32 are the ELF32 offsets; reading them at the
+    // ELF64 offsets (32/40) silently yields empty maps/sections (the bug
+    // this test guards on a real arm-linux-musleabihf binary).
+    const shstr = "\x00.text\x00.shstrtab\x00";
+    const phoff: u32 = 52;
+    const shoff: u32 = 52 + 32;
+    const str_off: u32 = shoff + 3 * 40;
+    const total: usize = @intCast(str_off + shstr.len);
+    const b = try alloc.alloc(u8, total);
+    @memset(b, 0);
+    @memcpy(b[0..4], "\x7fELF");
+    b[4] = 1; // ELFCLASS32
+    b[5] = 1; // little endian
+    b[6] = 1;
+    w16(b, 16, 2); // ET_EXEC
+    w16(b, 18, 40); // EM_ARM
+    w32(b, 20, 1);
+    w32(b, 24, 0x10010); // entry
+    w32(b, 28, phoff);
+    w32(b, 32, shoff);
+    w32(b, 36, 0); // flags
+    w16(b, 40, 52);
+    w16(b, 42, 32); // phentsize
+    w16(b, 44, 1); // phnum
+    w16(b, 46, 40); // shentsize
+    w16(b, 48, 3); // shnum
+    w16(b, 50, 2); // shstrndx
+    // PT_LOAD phdr at 52 (Elf32: type, offset, vaddr, paddr, filesz, memsz, flags, align)
+    w32(b, phoff + 0, 1);
+    w32(b, phoff + 4, 0);
+    w32(b, phoff + 8, 0x10000);
+    w32(b, phoff + 12, 0x10000);
+    w32(b, phoff + 16, 0x1000);
+    w32(b, phoff + 20, 0x1000);
+    w32(b, phoff + 24, 5);
+    w32(b, phoff + 28, 0x1000);
+    // shdr[1] = .text (name offset 1), shdr[2] = .shstrtab (name offset 7)
+    const s1: usize = @intCast(shoff + 40);
+    w32(b, s1 + 0, 1);
+    w32(b, s1 + 4, 1); // SHT_PROGBITS
+    w32(b, s1 + 8, 6);
+    w32(b, s1 + 12, 0x10000);
+    w32(b, s1 + 16, 0);
+    w32(b, s1 + 20, 0x100);
+    w32(b, s1 + 24, 4);
+    const s2: usize = @intCast(shoff + 80);
+    w32(b, s2 + 0, 7);
+    w32(b, s2 + 4, 3); // SHT_STRTAB
+    w32(b, s2 + 16, str_off);
+    w32(b, s2 + 20, @intCast(shstr.len));
+    w32(b, s2 + 24, 1);
+    @memcpy(b[@intCast(str_off)..], shstr);
+
+    const digest: [32]u8 = @splat(0);
+    const bin = try parse(alloc, "elf32", b, digest);
+    try std.testing.expectEqual(model.Arch.arm, bin.arch);
+    try std.testing.expectEqual(@as(u64, 0x10010), bin.entrypoint);
+    try std.testing.expectEqual(@as(usize, 1), bin.maps.len);
+    try std.testing.expectEqual(@as(u64, 0x10000), bin.maps[0].va);
+    try std.testing.expectEqual(@as(usize, 2), bin.sections.len);
+    try std.testing.expectEqualStrings(".text", bin.sections[0].name);
 }

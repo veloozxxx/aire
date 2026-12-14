@@ -1,0 +1,76 @@
+# hunt.aire -- focused hunt on ONE function in ONE binary, aire only.
+# Run:  aire script examples/hunt.aire TARGET=<path> FUNC=<0xaddr>
+#   e.g. aire script examples/hunt.aire TARGET=/bin/ls FUNC=0x4020
+# NOTE on `ws`: aire script has NO `ws` command (src/script.zig language is
+# file/let/set/op lines/echo/!shell/exit). Whole-tree search stays on the CLI:
+#   aire ws <dir> find_bytes "48 8B ??" --limit 50
+#   aire ws <dir> find_text "/decrypt" --ignore-case
+#   aire ws <dir> strings "http" --json
+#   aire ws <dir> survey
+# Inside a script you may drop to a shell with `!shell cmd...` (escape hatch),
+# e.g. the commented line at the bottom. The workflow here needs neither.
+# NOTE on errors: a bad address prints `error: ...` to stderr and the script
+# continues (by design). $FUNC is yours to fill from `functions` output.
+
+# --- target + function under hunt ----------------------------------------------
+# Seeded by TARGET=<path> FUNC=<0xaddr> arguments. Defaults (uncomment to use):
+# let TARGET = /bin/ls
+# let FUNC = 0x4020
+file $TARGET
+echo === hunting $FUNC in $TARGET ===
+
+# --- stage a writable working copy ----------------------------------------------
+# rename/comment persist <target>.aire.json NEXT TO the binary, so the hunt
+# runs on a byte-identical copy in /tmp (same sha256, same VAs) instead of
+# annotating the original install dir -- which is usually read-only. `!shell`
+# runs cp directly (argv, no shell parsing). Point WORK elsewhere if /tmp is
+# not writable on your box. If you would rather annotate in place, delete the
+# next two lines and the second `file` below and hunt $TARGET directly.
+let WORK = /tmp/aire-hunt-target
+!shell cp $TARGET $WORK
+file $WORK
+
+# --- 1. sigscan: anchor this function (or a stub it calls) by AOB --------------
+# Pattern language: bytes, `??`, nibble wildcards (`4?`); --rip N resolves a
+# RIP-relative target N bytes into the match; --unique fails unless 1 hit.
+# Example stub: xor eax,eax; ret. Replace with the target's real anchor.
+echo === sigscan stub ===
+sigscan "31 c0 c3" --limit 5
+
+# --- 2. xrefs: who calls/jumps/refs $FUNC, and what $FUNC references -----------
+echo === xrefs_to $FUNC ===
+xrefs_to --addr $FUNC --limit 20
+echo === xrefs_from $FUNC ===
+xrefs_from --addr $FUNC --limit 20
+
+# --- 3. cfg + decompile of the function at $FUNC --------------------------------
+# cfg: basic blocks with succ/pred edges, external targets, per-block calls.
+# decompile: built-in native x86/x86_64 lifter only (no subprocess)
+# for other arches; --depth expands direct callees (BFS), --max-funcs caps it.
+echo === cfg $FUNC ===
+cfg --addr $FUNC
+echo === decompile $FUNC ===
+decompile --addr $FUNC --depth 1 --max-funcs 4
+
+# --- 4. persist a name + comment in the sidecar (<target>.aire.json) ------------
+# rename/comment write <path>.aire.json next to the target, sha256-bound, and
+# are re-applied on every later open. Text travels in --name for BOTH ops.
+# The sidecar lands next to $WORK (the staged copy above) -- rename/comment
+# on the current file, so they inherit the copy, not the read-only original.
+echo === rename + comment $FUNC ===
+rename --addr $FUNC --name hunt_candidate
+comment --addr $FUNC --name "hunt: review xrefs above before calling this"
+
+# Verify on a fresh open: sidecars are applied when a file is opened, so
+# reload $WORK -- the renamed function now shows its new name in `functions`.
+file $WORK
+echo === functions after sidecar ===
+functions --limit 5
+
+# --- optional escape hatch (not needed for this workflow) -----------------------
+# Seed a tree dir (DIR=<dir> after the script name) and fan out with ws via
+# the shell out. `aire` must be on PATH for this line:
+# !shell aire ws $DIR find_text "VirtualAlloc" --limit 20
+
+echo hunt done $TARGET $FUNC
+exit 0

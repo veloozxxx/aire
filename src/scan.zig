@@ -646,6 +646,265 @@ pub fn sigscanFiltered(
     return out.toOwnedSlice(alloc);
 }
 
+/// One raw-file hit: file offset, VA when the offset is file-backed by a map,
+/// and the containing section name when one covers it.
+/// Parse an AOB pattern ("48 8B ??"); if the text has no spaces and is even
+/// hex ("488B"), insert the breaks first so both spellings work.
+pub fn parsePatternOrHex(alloc: Allocator, text: []const u8) SigError![]MaskedByte {
+    const t = std.mem.trim(u8, text, " \t");
+    if (t.len == 0 or std.mem.indexOfScalar(u8, t, ' ') != null or std.mem.indexOfScalar(u8, t, '\t') != null) {
+        return parsePatternMasked(alloc, t);
+    }
+    if (t.len % 2 != 0) return error.BadSignature;
+    for (t) |c| {
+        if (hexVal(c) == null and c != '?') return error.BadSignature;
+    }
+    var spaced: std.ArrayList(u8) = .empty;
+    defer spaced.deinit(alloc);
+    var i: usize = 0;
+    while (i < t.len) : (i += 2) {
+        if (i > 0) try spaced.append(alloc, ' ');
+        try spaced.appendSlice(alloc, t[i .. i + 2]);
+    }
+    return parsePatternMasked(alloc, spaced.items);
+}
+
+/// Literal text as an exact masked pattern. `insensitive` folds ASCII case
+/// by emitting, for letters, a nibble-pair that still matches both cases:
+/// done as two masked bytes is impossible, so insensitive letters use mask
+/// 0xdf on the low bits via a value/mask pair per byte is wrong for letters
+/// (0x41 'A' vs 0x61 'a' differ in bit 0x20, which mask 0xdf clears).
+/// That gives true ASCII case-insensitive matching for A-Z/a-z only.
+pub fn maskedFromText(alloc: Allocator, text: []const u8, insensitive: bool) ![]MaskedByte {
+    if (text.len == 0) return error.BadSignature;
+    if (text.len > 4096) return error.BadSignature;
+    const out = try alloc.alloc(MaskedByte, text.len);
+    for (text, 0..) |c, i| {
+        if (insensitive and ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z'))) {
+            out[i] = .{ .value = c & 0xdf, .mask = 0xdf };
+        } else {
+            out[i] = .{ .value = c, .mask = 0xff };
+        }
+    }
+    return out;
+}
+
+pub const RawMatch = struct {
+    offset: u64,
+    addr: ?u64,
+    section: ?[]const u8,
+};
+
+pub const RawFindResult = struct {
+    items: []RawMatch,
+    truncated: bool,
+};
+
+/// File-size floor for the parallel raw search. Below this the spawn and
+/// merge overhead costs more than the scan itself saves, so the
+/// single-threaded path runs unchanged.
+const raw_par_threshold: usize = 4 << 20;
+/// Smallest chunk worth handing to a worker; caps the effective thread
+/// count at data.len / raw_par_min_chunk on top of the hard cap.
+const raw_par_min_chunk: usize = 1 << 20;
+const raw_par_max_threads: usize = 16;
+
+/// Outcome of one chunk scan. `err` carries a worker failure back to the
+/// joining thread, which owns all allocation and cleanup.
+const RawChunkResult = struct {
+    items: []RawMatch = &.{},
+    truncated: bool = false,
+    err: ?anyerror = null,
+};
+
+fn rawMatchAt(bin: *const Binary, off: usize) RawMatch {
+    const va = bin.offsetToVa(@intCast(off));
+    var section: ?[]const u8 = null;
+    if (va) |v| {
+        for (bin.sections) |s| {
+            const span = @max(s.vsize, s.raw_size);
+            if (v >= s.va and v < s.va +% span) {
+                section = s.name;
+                break;
+            }
+        }
+    }
+    return .{ .offset = off, .addr = va, .section = section };
+}
+
+/// Scan for hits whose START lies in [chunk_start, chunk_end). A hit may
+/// read up to pattern.len bytes past chunk_end (still inside `bin.data`),
+/// so a pattern straddling a seam belongs to the chunk holding its first
+/// byte: no duplicate, no miss, and the anchor search is bounded by
+/// last_start so it can never walk past the end of the data. Each call
+/// collects at most `cap` hits and reports whether more existed in range.
+fn scanRawRange(
+    alloc: Allocator,
+    bin: *const Binary,
+    pattern: []const MaskedByte,
+    cap: usize,
+    chunk_start: usize,
+    chunk_end: usize,
+) !RawChunkResult {
+    var out: std.ArrayList(RawMatch) = .empty;
+    errdefer out.deinit(alloc);
+    const d = bin.data;
+    // Callers guarantee pattern.len > 0 and pattern.len <= d.len.
+    const last_start = d.len - pattern.len;
+    // Valid starts are chunk_start..hi_start (exclusive), intersected with
+    // 0..=last_start. Anchor positions therefore stay below hi_start + k,
+    // which is <= last_start + 1 + k <= d.len for every anchor index k.
+    const hi_start = @min(chunk_end, last_start + 1);
+    // Anchor = first byte with the most constrained mask. Exact patterns
+    // keep the historical first-0xff choice; insensitive (0xdf-masked)
+    // patterns get a vectorized masked prefilter instead of a per-byte
+    // matchAt walk, which was the slow path vs grep on big raw files.
+    var anchor_k: ?usize = null;
+    var anchor_bits: u32 = 0;
+    for (pattern, 0..) |p, k| {
+        const bits = @popCount(p.mask);
+        if (bits > anchor_bits) {
+            anchor_bits = bits;
+            anchor_k = k;
+        }
+    }
+    var truncated = false;
+    var i = chunk_start;
+    while (i < hi_start) {
+        if (anchor_k) |k| {
+            const limit = hi_start + k;
+            const j = findByteMasked(d, i + k, pattern[k].mask, pattern[k].value, limit);
+            if (j >= limit) break;
+            i = j - k;
+        }
+        if (matchAt(d, i, pattern)) {
+            if (out.items.len >= cap) {
+                truncated = true;
+                break;
+            }
+            try out.append(alloc, rawMatchAt(bin, i));
+        }
+        i += 1;
+    }
+    return .{ .items = try out.toOwnedSlice(alloc), .truncated = truncated };
+}
+
+fn findBytesRawSingle(alloc: Allocator, bin: *const Binary, pattern: []const MaskedByte, cap: usize) !RawFindResult {
+    if (pattern.len == 0 or bin.data.len < pattern.len) {
+        return .{ .items = try alloc.alloc(RawMatch, 0), .truncated = false };
+    }
+    const r = try scanRawRange(alloc, bin, pattern, cap, 0, bin.data.len);
+    return .{ .items = r.items, .truncated = r.truncated };
+}
+
+const RawChunkJob = struct {
+    alloc: Allocator,
+    bin: *const Binary,
+    pattern: []const MaskedByte,
+    cap: usize,
+    start: usize,
+    end: usize,
+    result: RawChunkResult = .{},
+
+    fn run(self: *RawChunkJob) void {
+        self.result = scanRawRange(self.alloc, self.bin, self.pattern, self.cap, self.start, self.end) catch |e| .{ .err = e };
+    }
+};
+
+/// Thread-parallel raw byte search for huge single files. Splits
+/// [0, data.len) into `threads` contiguous chunks (capped at 16 and at
+/// one thread per raw_par_min_chunk bytes); each worker scans the starts
+/// in its chunk and may match past the chunk end, so seams neither lose
+/// nor double-count straddling hits. Results merge in chunk order and are
+/// cut at `cap`, keeping semantics identical to `findBytesRaw`: the first
+/// `cap` hits in offset order, `truncated` set when more existed.
+///
+/// No early exit on a global hit count: a later chunk can hold hits with
+/// smaller offsets than ones an earlier-finishing chunk already counted,
+/// and stopping early could drop hits that belong inside the first `cap`.
+/// The price is memory: worst case `threads * cap` RawMatch structs
+/// (16 * 100_000 = 1.6M entries) before the merge cuts to `cap`.
+/// `threads == 0` or data under raw_par_threshold delegates to the
+/// single-threaded search. A chunk whose spawn fails runs inline.
+pub fn findBytesRawPar(alloc: Allocator, bin: *const Binary, pattern: []const MaskedByte, cap: usize, threads: usize) !RawFindResult {
+    const d = bin.data;
+    if (threads == 0 or d.len < raw_par_threshold) return findBytesRawSingle(alloc, bin, pattern, cap);
+    if (pattern.len == 0 or d.len < pattern.len) return findBytesRawSingle(alloc, bin, pattern, cap);
+
+    const n = @min(@min(threads, raw_par_max_threads), @max(d.len / raw_par_min_chunk, 1));
+    if (n <= 1) return findBytesRawSingle(alloc, bin, pattern, cap);
+
+    const handles = try alloc.alloc(std.Thread, n);
+    errdefer alloc.free(handles);
+    const jobs = try alloc.alloc(RawChunkJob, n);
+    errdefer {
+        for (jobs) |*job| alloc.free(job.result.items);
+        alloc.free(jobs);
+    }
+
+    // Contiguous, near-equal chunks covering [0, d.len) with no gaps.
+    const base = d.len / n;
+    const rem = d.len % n;
+    for (jobs, 0..) |*job, ci| {
+        const start = ci * base + @min(ci, rem);
+        const end = start + base + @intFromBool(ci < rem);
+        job.* = .{ .alloc = alloc, .bin = bin, .pattern = pattern, .cap = cap, .start = start, .end = end };
+    }
+
+    var spawned: usize = 0;
+    for (jobs) |*job| {
+        const t = std.Thread.spawn(.{}, RawChunkJob.run, .{job}) catch {
+            job.run();
+            continue;
+        };
+        handles[spawned] = t;
+        spawned += 1;
+    }
+    for (handles[0..spawned]) |t| t.join();
+
+    for (jobs) |*job| {
+        if (job.result.err) |e| return e;
+    }
+
+    var total: usize = 0;
+    var truncated = false;
+    for (jobs) |*job| {
+        total +|= job.result.items.len;
+        truncated = truncated or job.result.truncated;
+    }
+    truncated = truncated or total > cap;
+    const keep = @min(total, cap);
+    const items = try alloc.alloc(RawMatch, keep);
+    var pos: usize = 0;
+    for (jobs) |*job| {
+        const take = @min(job.result.items.len, keep - pos);
+        @memcpy(items[pos..][0..take], job.result.items[0..take]);
+        pos += take;
+    }
+
+    for (jobs) |*job| alloc.free(job.result.items);
+    alloc.free(jobs);
+    alloc.free(handles);
+    return .{ .items = items, .truncated = truncated };
+}
+
+/// Raw byte search over the whole file image (`bin.data`), overlapping hits
+/// included. Unlike `sigscanFiltered` this does not require the hit to be in
+/// a loadable map: headers, overlays and other non-mapped bytes are found
+/// too, reported by file offset. Stops storing after `cap` hits. Files at
+/// or above raw_par_threshold are searched with the parallel path on
+/// `std.Thread.getCpuCount()` workers, falling back to single-threaded on
+/// any parallel failure; results are identical either way.
+pub fn findBytesRaw(alloc: Allocator, bin: *const Binary, pattern: []const MaskedByte, cap: usize) !RawFindResult {
+    if (bin.data.len >= raw_par_threshold) {
+        const threads = std.Thread.getCpuCount() catch 1;
+        return findBytesRawPar(alloc, bin, pattern, cap, threads) catch {
+            return findBytesRawSingle(alloc, bin, pattern, cap);
+        };
+    }
+    return findBytesRawSingle(alloc, bin, pattern, cap);
+}
+
 /// First index in [start, end) holding `value`, or `end`. Block-skips 32 bytes
 /// at a time; `end` is exclusive and is never exceeded.
 fn findByte(bytes: []const u8, start: usize, value: u8, end: usize) usize {
@@ -658,6 +917,24 @@ fn findByte(bytes: []const u8, start: usize, value: u8, end: usize) usize {
     }
     while (i < end) : (i += 1) {
         if (bytes[i] == value) return i;
+    }
+    return end;
+}
+
+/// First index in [start, end) with (b & mask) == (value & mask), or end.
+/// Vectorized block skip for masked anchors (insensitive search).
+fn findByteMasked(bytes: []const u8, start: usize, mask: u8, value: u8, end: usize) usize {
+    const V = @Vector(32, u8);
+    const want = value & mask;
+    var i = start;
+    while (i + 32 <= end) {
+        const v: V = bytes[i..][0..32].*;
+        const masked = v & @as(V, @splat(mask));
+        if (@reduce(.Or, masked == @as(V, @splat(want)))) break;
+        i += 32;
+    }
+    while (i < end) : (i += 1) {
+        if ((bytes[i] & mask) == want) return i;
     }
     return end;
 }
@@ -2006,4 +2283,107 @@ test "thumb inline data that looks like a branch is not decoded as one" {
     const refs = try xrefsFrom(alloc, &bin, 0x2000, bytes.len, 16);
     defer alloc.free(refs);
     try std.testing.expectEqual(@as(usize, 0), refs.len);
+}
+
+test "findBytesRaw finds overlapping hits anywhere in the raw file" {
+    const alloc = std.testing.allocator;
+    // bytes in a header-like prefix (not in any map) must still be found.
+    const bytes = [_]u8{ 0xAA, 0xBB, 0xAA, 0xBB, 0xAA, 0x00, 0xDE, 0xAD };
+    const maps = [_]model.Map{.{ .va = 0x1000, .mem_size = 4, .file_off = 4, .file_size = 4, .rights = 5 }};
+    const secs = [_]model.Section{.{ .name = ".text", .va = 0x1000, .vsize = 4, .file_offset = 4, .raw_size = 4, .rights = 5 }};
+    const bin = testBin(&bytes, &maps, &secs, .x86_64);
+    const pat = try parsePatternOrHex(alloc, "AA BB");
+    defer alloc.free(pat);
+    const res = try findBytesRaw(alloc, &bin, pat, 100);
+    defer alloc.free(res.items);
+    try std.testing.expectEqual(@as(usize, 2), res.items.len);
+    try std.testing.expectEqual(@as(u64, 0), res.items[0].offset);
+    try std.testing.expectEqual(@as(u64, 2), res.items[1].offset);
+    try std.testing.expect(res.items[0].addr == null); // unmapped prefix
+    try std.testing.expect(res.items[1].addr == null);
+    const pat2 = try parsePatternOrHex(alloc, "AA 00");
+    defer alloc.free(pat2);
+    const res2 = try findBytesRaw(alloc, &bin, pat2, 100);
+    defer alloc.free(res2.items);
+    try std.testing.expectEqual(@as(usize, 1), res2.items.len);
+    try std.testing.expectEqual(@as(u64, 0x1000), res2.items[0].addr orelse 0);
+    try std.testing.expectEqualStrings(".text", res2.items[0].section orelse "");
+}
+
+test "findBytesRawPar matches single-threaded across chunk seams" {
+    const alloc = std.testing.allocator;
+    const total: usize = 5 << 20; // >4MiB par threshold, divisible by 4 chunks
+    const data = try alloc.alloc(u8, total);
+    defer alloc.free(data);
+    @memset(data, 0);
+    const plen: usize = 4;
+    const seam = total / 4;
+    // seam-1 and seam cannot both hold a plen-byte hit (they overlap), so
+    // the three internal seams get one placement each: straddle, exact
+    // chunk start, straddle.
+    const want = [_]u64{
+        0, // first byte of the file
+        seam - 1, // hit straddles seam 1, belongs to chunk 0 by its start
+        2 * seam, // first start of chunk 2
+        3 * seam - 2, // hit straddles seam 3, belongs to chunk 2 by its start
+        total - plen, // last possible start in the file
+    };
+    const needle = [_]u8{ 0xDE, 0xAD, 0xBE, 0xEF };
+    for (want) |off| @memcpy(data[@intCast(off)..][0..plen], &needle);
+
+    const maps = [_]model.Map{.{ .va = 0x100000, .mem_size = total, .file_off = 0, .file_size = total, .rights = 5 }};
+    const secs = [_]model.Section{.{ .name = ".text", .va = 0x100000, .vsize = total, .file_offset = 0, .raw_size = total, .rights = 5 }};
+    const bin = testBin(data, &maps, &secs, .x86_64);
+    const pat = try parsePatternOrHex(alloc, "DE AD BE EF");
+    defer alloc.free(pat);
+
+    const par = try findBytesRawPar(alloc, &bin, pat, 100, 4);
+    defer alloc.free(par.items);
+    try std.testing.expect(!par.truncated);
+    try std.testing.expectEqual(want.len, par.items.len);
+    for (want, par.items) |wo, hit| try std.testing.expectEqual(wo, hit.offset);
+
+    // Equivalence with the single-threaded path and with the public
+    // dispatcher (which picks the parallel path itself at this size):
+    // identical offset streams, identical truncation at a small cap.
+    const single = try findBytesRawSingle(alloc, &bin, pat, 100);
+    defer alloc.free(single.items);
+    try std.testing.expectEqual(single.items.len, par.items.len);
+    for (single.items, par.items) |s, p| try std.testing.expectEqual(s.offset, p.offset);
+
+    const via_pub = try findBytesRaw(alloc, &bin, pat, 100);
+    defer alloc.free(via_pub.items);
+    try std.testing.expectEqual(par.items.len, via_pub.items.len);
+    for (par.items, via_pub.items) |p, v| try std.testing.expectEqual(p.offset, v.offset);
+
+    const par_capped = try findBytesRawPar(alloc, &bin, pat, 2, 4);
+    defer alloc.free(par_capped.items);
+    try std.testing.expect(par_capped.truncated);
+    try std.testing.expectEqual(@as(usize, 2), par_capped.items.len);
+    try std.testing.expectEqual(want[0], par_capped.items[0].offset);
+    try std.testing.expectEqual(want[1], par_capped.items[1].offset);
+
+    const single_capped = try findBytesRawSingle(alloc, &bin, pat, 2);
+    defer alloc.free(single_capped.items);
+    try std.testing.expectEqual(par_capped.truncated, single_capped.truncated);
+    for (par_capped.items, single_capped.items) |p, s| try std.testing.expectEqual(s.offset, p.offset);
+}
+
+test "parsePatternOrHex accepts continuous hex" {
+    const alloc = std.testing.allocator;
+    const pat = try parsePatternOrHex(alloc, "488b0f");
+    defer alloc.free(pat);
+    try std.testing.expectEqual(@as(usize, 3), pat.len);
+    try std.testing.expectEqual(@as(u8, 0x48), pat[0].value);
+    try std.testing.expectEqual(@as(u8, 0x0f), pat[2].value);
+}
+
+test "maskedFromText insensitive folds ASCII case only" {
+    const alloc = std.testing.allocator;
+    const pat = try maskedFromText(alloc, "Ab1", true);
+    defer alloc.free(pat);
+    try std.testing.expect((@as(u8, 'a') & pat[0].mask) == pat[0].value);
+    try std.testing.expect((@as(u8, 'A') & pat[0].mask) == pat[0].value);
+    try std.testing.expect((@as(u8, 'b') & pat[1].mask) == pat[1].value);
+    try std.testing.expectEqual(@as(u8, 0xff), pat[2].mask);
 }
